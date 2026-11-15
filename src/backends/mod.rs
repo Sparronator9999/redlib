@@ -13,8 +13,6 @@ pub mod gql;
 mod json;
 #[cfg(test)]
 mod live_tests;
-#[cfg(feature = "obscura")]
-pub mod obscura;
 mod score;
 pub mod scraped;
 pub mod stale;
@@ -66,14 +64,7 @@ pub trait Backend: Sync {
 pub type Fetch<'a> = Pin<Box<dyn Future<Output = Result<Value, Failure>> + Send + 'a>>;
 
 /// Every backend this build has.
-static BACKENDS: &[&dyn Backend] = &[
-	#[cfg(feature = "obscura")]
-	&obscura::ObscuraCookiedJson,
-	&json::Json,
-	&gql::Gql,
-	&cookied_json::CookiedJson,
-	&scraped::Scraped,
-];
+static BACKENDS: &[&dyn Backend] = &[&json::Json, &gql::Gql, &cookied_json::CookiedJson, &scraped::Scraped];
 
 /// The kinds of Reddit data.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,7 +75,7 @@ pub enum Kind {
 	Comments,
 	/// Posts of a subreddit, popular and the front page.
 	Listing,
-	/// r/all, which Reddit retired; JSON still serves it as `r/all+`.
+	/// r/all, which Reddit retired; JSON still serves it as `r/all%2B`.
 	All,
 	/// Subreddit info (`/r/<sub>/about`).
 	Subreddit,
@@ -115,13 +106,14 @@ impl Kind {
 	/// always blocked for comments, so it goes last there.
 	fn default_order(self) -> &'static str {
 		match self {
-			Self::Post | Self::Subreddit | Self::Search => "gql, json, cookied-json, obscura-cookied-json",
-			// Reddit answers anonymous user JSON with 403 whatever the client
-			Self::User => "gql, cookied-json, obscura-cookied-json",
-			Self::Comments => "gql, cookied-json, obscura-cookied-json, scraped, json",
-			Self::Listing => "json, gql, cookied-json, obscura-cookied-json",
-			Self::All => "json, gql, cookied-json, obscura-cookied-json",
-			Self::Wiki | Self::Duplicates => "json, cookied-json, obscura-cookied-json",
+			Self::Post | Self::Subreddit | Self::Search => "gql, json, cookied-json",
+			// Reddit answers anonymous user and wiki JSON with 403 whatever the client
+			Self::User | Self::Wiki => "gql, cookied-json",
+			Self::Comments => "gql, cookied-json, scraped, json",
+			// Only `scraped` serves the sorts Reddit refuses to the JSON API for combined feeds
+			Self::Listing => "json, gql, scraped, cookied-json",
+			Self::All => "json, gql, cookied-json",
+			Self::Duplicates => "json, cookied-json",
 		}
 	}
 
@@ -140,10 +132,11 @@ impl Kind {
 	}
 
 	/// The JSON API path for `path`: Reddit answers `/r/all` with 403 but
-	/// still serves the same feed as the "multireddit" `/r/all+`.
+	/// still serves the same feed as the "multireddit" `/r/all%2B`. A bare `+`
+	/// reads as a space and gets a fixed copy of r/popular's first page.
 	pub fn json_path(path: &str) -> std::borrow::Cow<'_, str> {
 		match path.strip_prefix("/r/all") {
-			Some(rest) if Self::of(path) == Self::All => format!("/r/all+{rest}").into(),
+			Some(rest) if Self::of(path) == Self::All => format!("/r/all%2B{rest}").into(),
 			_ => path.into(),
 		}
 	}
@@ -158,7 +151,7 @@ impl Kind {
 			["user" | "u", ..] => Self::User,
 			["search", ..] | ["subreddits" | "users", "search", ..] | ["r", _, "search", ..] => Self::Search,
 			["r", _, "wiki", ..] | ["wiki", ..] => Self::Wiki,
-			["r", _, "about", ..] => Self::Subreddit,
+			["r", _, "about", ..] | ["r", _, "api", "widgets"] => Self::Subreddit,
 			["r", "all", ..] => Self::All,
 			_ => Self::Listing,
 		}
@@ -297,14 +290,30 @@ fn cursor_owner(path: &str) -> Option<&'static str> {
 	})
 }
 
+/// The r/popular region `path` asks for, unless it's global. Only `json`
+/// applies it, so it is tried first.
+fn region(path: &str) -> Option<String> {
+	if !path.starts_with("/r/popular") {
+		return None;
+	}
+	param(&format!("?{}", path.split_once('?')?.1), "geo_filter").filter(|region| !region.is_empty() && region != "GLOBAL")
+}
+
 /// Fetches `path` from the first backend that serves it, and names that backend.
 /// When Reddit refuses or fails, the last good response is served instead.
 pub async fn fetch(path: String, quarantine: bool) -> Result<(Value, &'static str), String> {
-	match fetch_fresh(path.clone(), quarantine).await {
+	let found = match fetch_fresh(path.clone(), quarantine).await {
 		Ok(found) => Ok(found),
 		Err((msg, true)) => stale::load(&path, quarantine).ok_or(msg),
 		Err((msg, false)) => Err(msg),
+	};
+	// Reddit echoes the region it applied; other backends' feeds have none
+	if let Ok((json, _)) = &found {
+		if region(&path).is_some() && json["data"]["geo_filter"].is_null() {
+			stale::mark_region_ignored();
+		}
 	}
+	found
 }
 
 /// `fetch` without the stale fallback; the error says whether Reddit failed
@@ -318,7 +327,13 @@ async fn fetch_fresh(path: String, quarantine: bool) -> Result<(Value, &'static 
 
 	let backends: Order = match cursor_owner(&path).filter(|_| kind == Kind::Comments) {
 		Some(owner) => BACKENDS.iter().copied().filter(|backend| backend.name() == owner).collect(),
-		None => order(kind),
+		None => {
+			let mut order = order(kind);
+			if region(&path).is_some() {
+				order.sort_by_key(|backend| backend.name() != "json");
+			}
+			order
+		}
 	};
 	for backend in backends.into_iter().filter(|backend| usable(kind, *backend)) {
 		let result = backend.fetch(&path, quarantine).await;
@@ -451,15 +466,17 @@ mod tests {
 		order.iter().map(|backend| backend.name()).collect()
 	}
 
-	/// `expected` without the backends this build doesn't have.
-	fn in_build<'a>(expected: &[&'a str]) -> Vec<&'a str> {
-		expected.iter().copied().filter(|name| BACKENDS.iter().any(|backend| backend.name() == *name)).collect()
+	#[test]
+	fn test_region() {
+		assert_eq!(region("/r/popular/hot.json?&raw_json=1&geo_filter=DE"), Some("DE".into()));
+		assert_eq!(region("/r/popular/hot.json?&raw_json=1&geo_filter=GLOBAL"), None);
+		assert_eq!(region("/r/rust/hot.json?geo_filter=DE"), None);
 	}
 
 	#[test]
 	fn test_json_path() {
-		assert_eq!(Kind::json_path("/r/all/new.json?raw_json=1"), "/r/all+/new.json?raw_json=1");
-		assert_eq!(Kind::json_path("/r/all.json?raw_json=1"), "/r/all+.json?raw_json=1");
+		assert_eq!(Kind::json_path("/r/all/new.json?raw_json=1"), "/r/all%2B/new.json?raw_json=1");
+		assert_eq!(Kind::json_path("/r/all.json?raw_json=1"), "/r/all%2B.json?raw_json=1");
 		for path in ["/r/allthingsdnd/hot.json", "/r/all/search.json?q=rust", "/r/all/about.json", "/r/rust/hot.json"] {
 			assert_eq!(Kind::json_path(path), path);
 		}
@@ -491,10 +508,10 @@ mod tests {
 	#[test]
 	#[sealed_test]
 	fn test_default_order() {
-		assert_eq!(names(&order(Kind::Comments)), in_build(&["gql", "cookied-json", "obscura-cookied-json", "scraped", "json"]));
-		assert_eq!(names(&order(Kind::Listing)), in_build(&["json", "gql", "cookied-json", "obscura-cookied-json"]));
-		assert_eq!(names(&order(Kind::Wiki)), in_build(&["json", "cookied-json", "obscura-cookied-json"]));
-		assert_eq!(names(&order(Kind::All)), in_build(&["json", "gql", "cookied-json", "obscura-cookied-json"]));
+		assert_eq!(names(&order(Kind::Comments)), ["gql", "cookied-json", "scraped", "json"]);
+		assert_eq!(names(&order(Kind::Listing)), ["json", "gql", "scraped", "cookied-json"]);
+		assert_eq!(names(&order(Kind::Wiki)), ["gql", "cookied-json"]);
+		assert_eq!(names(&order(Kind::All)), ["json", "gql", "cookied-json"]);
 	}
 
 	#[test]
@@ -507,14 +524,14 @@ mod tests {
 	#[test]
 	#[sealed_test(env = [("REDLIB_ENDPOINTS", ""), ("REDLIB_ENDPOINTS_LISTING", "gql")])]
 	fn test_empty_setting_means_unset() {
-		assert_eq!(names(&order(Kind::Wiki)), in_build(&["json", "cookied-json", "obscura-cookied-json"]));
+		assert_eq!(names(&order(Kind::Wiki)), ["gql", "cookied-json"]);
 		assert_eq!(names(&order(Kind::Listing)), ["gql"]);
 	}
 
 	#[test]
 	#[sealed_test(env = [("REDLIB_ENDPOINTS_USER", "nonsense")])]
 	fn test_unusable_order_falls_back_to_the_default() {
-		assert_eq!(names(&order(Kind::User)), in_build(&["gql", "cookied-json", "obscura-cookied-json"]));
+		assert_eq!(names(&order(Kind::User)), ["gql", "cookied-json"]);
 	}
 
 	#[test]
@@ -541,6 +558,7 @@ mod tests {
 			("/r/all.json", Kind::All),
 			("/r/all/search.json?q=rust", Kind::Search),
 			("/r/rust/about.json?raw_json=1", Kind::Subreddit),
+			("/r/rust/api/widgets?raw_json=1", Kind::Subreddit),
 			("/search.json?q=rust", Kind::Search),
 			("/r/rust/search.json?q=async&restrict_sr=on", Kind::Search),
 			("/subreddits/search.json?q=rust&limit=3", Kind::Search),

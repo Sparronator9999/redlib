@@ -5,8 +5,9 @@
 //! pass without doing anything (CI sets it from a repository secret, which
 //! pull requests from forks don't get).
 
-use super::{cookied_json::CookiedJson, gql::Gql, json::Json, Backend};
+use super::{cookied_json::CookiedJson, gql::Gql, json::Json, scraped::Scraped, Backend};
 use crate::client::block_on_shared;
+use sealed_test::prelude::*;
 use serde_json::Value;
 
 /// A post that has comments and stays up.
@@ -96,23 +97,93 @@ fn test_gql_popular() {
 	assert_posts(&get(&Gql, "/r/popular/hot.json?raw_json=1"), "gql popular");
 }
 
+/// Reddit refuses `/new` to the JSON API; the old listing page still has it.
+#[test]
+#[ignore = "www.reddit.com answers GitHub's runners with 403; run with --include-ignored"]
+fn test_scraped_combined_feed() {
+	// Reddit redirects to `golang+rust`
+	let page = get(&Scraped, "/r/rust%2Bgolang/new.json?&raw_json=1&limit=5");
+	assert_posts(&page, "scraped combined feed");
+	let posts = children(&page, "scraped combined feed");
+	assert!(posts.len() <= 5, "{page}");
+	assert!(
+		posts.iter().all(|p| ["rust", "golang"].contains(&p["data"]["subreddit"].as_str().unwrap_or_default())),
+		"{page}"
+	);
+	let created: Vec<f64> = posts.iter().filter_map(|p| p["data"]["created_utc"].as_f64()).collect();
+	assert!(created.first() > created.last(), "scraped combined feed: not newest first: {created:?}");
+
+	// The next page has other posts
+	let after = page["data"]["after"].as_str().expect("scraped combined feed: no next page");
+	let next = get(&Scraped, &format!("/r/rust%2Bgolang/new.json?&raw_json=1&limit=5&after={after}"));
+	assert_posts(&next, "scraped combined feed page 2");
+	let first = &posts[0]["data"]["id"];
+	assert!(children(&next, "scraped combined feed page 2").iter().all(|p| &p["data"]["id"] != first), "{next}");
+
+	// Hot is the page without a sort
+	assert_posts(&get(&Scraped, "/r/golang%2Brust/hot.json?&raw_json=1&limit=5"), "scraped combined feed hot");
+	assert!(matches!(
+		block_on_shared(Scraped.fetch("/r/rust/new.json?raw_json=1", false)),
+		Err(super::Failure::Unsupported)
+	));
+}
+
+/// Sessions get the old listing page too, for hosts Reddit blocks logged out.
+#[test]
+#[ignore = "www.reddit.com answers GitHub's runners with 403; run with --include-ignored"]
+fn test_cookied_json_combined_feed() {
+	if !has_session(&CookiedJson) {
+		return;
+	}
+	let page = get(&CookiedJson, "/r/rust%2Bgolang/new.json?&raw_json=1&limit=5");
+	assert_posts(&page, "cookied-json combined feed");
+	assert!(page["data"]["after"].as_str().is_some_and(|after| after.starts_with("t3_")), "{page}");
+}
+
 /// `AllFeedSdui` is gone from the app; this fails once Reddit drops its hash.
 #[test]
 fn test_gql_all() {
 	assert_posts(&get(&Gql, "/r/all/hot.json?raw_json=1"), "gql all");
 }
 
-/// Fails once Reddit closes the `r/all+` gap as well.
+/// Fails once Reddit closes the `r/all%2B` gap as well. A bare `r/all+`
+/// gets a fixed copy of r/popular's first page that ignores `after`.
 #[test]
 fn test_json_all() {
-	let page = get(&Json, "/r/all/new.json?raw_json=1");
+	let page = get(&Json, "/r/all/hot.json?raw_json=1");
 	assert_posts(&page, "json all");
 	assert!(children(&page, "json all").len() >= 20, "json all: page size ignored");
+	let after = page["data"]["after"].as_str().expect("json all: no after");
+	let next = get(&Json, &format!("/r/all/hot.json?raw_json=1&after={after}"));
+	assert_ne!(
+		children(&next, "json all")[0]["data"]["id"],
+		children(&page, "json all")[0]["data"]["id"],
+		"json all: after ignored"
+	);
+}
+
+/// Reddit refuses `/new` to every browser with the same page as a blocked one,
+/// which mustn't switch away from a browser it serves.
+#[test]
+#[sealed_test]
+fn test_json_path_block_keeps_the_emulation() {
+	let _ = crate::client::CLIENT.load();
+	let before = crate::client::current_emulation();
+	let _ = block_on_shared(Json.fetch("/r/rust/new.json?raw_json=1", false));
+	assert_eq!(crate::client::current_emulation(), before);
 }
 
 #[test]
 fn test_gql_subreddit_info() {
 	assert_subreddit(&get(&Gql, "/r/rust/about.json?raw_json=1"), "gql about");
+}
+
+#[test]
+fn test_gql_wiki() {
+	let page = get(&Gql, "/r/linux/wiki/index.json?raw_json=1");
+	assert!(page["data"]["content_html"].as_str().is_some_and(|html| html.contains("<a href=")), "gql wiki: {page}");
+	let missing = get(&Gql, "/r/linux/wiki/doesnotexist.json?raw_json=1");
+	assert_eq!(missing["reason"], "PAGE_NOT_FOUND", "gql missing wiki page: {missing}");
 }
 
 #[test]
@@ -196,11 +267,9 @@ fn test_cookied_json() {
 	}
 }
 
-#[cfg(feature = "obscura")]
 #[test]
-fn test_obscura_cookied_json() {
-	use super::obscura::ObscuraCookiedJson;
-	if has_session(&ObscuraCookiedJson) {
-		core_paths(&ObscuraCookiedJson);
+fn test_cookied_json_all() {
+	if has_session(&CookiedJson) {
+		assert_posts(&get(&CookiedJson, "/r/all/hot.json?raw_json=1"), "cookied-json all");
 	}
 }

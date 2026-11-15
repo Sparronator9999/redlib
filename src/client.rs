@@ -16,10 +16,11 @@ use std::path::Path;
 use std::result::Result;
 use std::sync::atomic::Ordering;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
-use wreq::dns::{Addrs, GaiResolver, Name, Resolve, Resolving};
+use wreq::dns::{Addrs, Name, Resolve, Resolving};
 use wreq::redirect::Policy;
+use wreq::tls::trust::{CertStore, Certificate};
 use wreq::{header as wreq_header, Client as WreqClient, Method, Response as WreqResponse};
 use wreq_util::{Emulation, Platform, Profile};
 
@@ -47,6 +48,9 @@ const REDDIT_COOKIE_FILE_RECHECK_SECS: u64 = 10;
 const REDDIT_COOKIE_MAX_LEN: usize = 8192;
 
 pub static CLIENT: LazyLock<ArcSwap<WreqClient>> = LazyLock::new(|| ArcSwap::from_pointee(build_client()));
+
+/// A desktop browser, for pages reddit.com doesn't serve to phones, which `CLIENT` may emulate.
+pub(crate) static DESKTOP_CLIENT: LazyLock<WreqClient> = LazyLock::new(|| client_for(Profile::Safari26_4, Platform::MacOS));
 
 /// Runs `future` on one runtime shared by every test. `CLIENT` keeps its
 /// connections in a pool, and each connection lives on the runtime that opened
@@ -86,8 +90,10 @@ const REFUSED: u32 = 1;
 /// How long a fingerprint Reddit blocked at runtime is left out of the draw.
 const BLOCK_SECS: u64 = 6 * 60 * 60;
 
-/// Reddit blocks anonymous JSON for Chrome 132+, Edge 135+ and Firefox 135+
-/// (probe, October 2026). No OkHttp: Reddit blocks most of it outright.
+/// Reddit blocks anonymous JSON for Chrome 132+, Edge 135+ (probe, October
+/// 2026) and every Firefox (probe, November 2026), and anonymous GraphQL for
+/// Chrome 131-, Edge 134- and Opera (probe, November 2026), so only Safari
+/// passes both. No OkHttp: Reddit blocks most of it outright.
 const EMULATIONS: &[(Profile, &[Platform], u32)] = {
 	use Platform::*;
 	use Profile::*;
@@ -96,30 +102,30 @@ const EMULATIONS: &[(Profile, &[Platform], u32)] = {
 		(Chrome147, &[Windows, MacOS, Linux, Android], REFUSED),
 		(Chrome146, &[Windows, MacOS, Linux, Android], REFUSED),
 		(Chrome145, &[Windows, MacOS, Linux, Android], REFUSED),
-		(Chrome131, &[Windows, MacOS, Linux, Android], SERVED),
-		(Chrome130, &[Windows, MacOS, Linux, Android], SERVED),
-		(Chrome129, &[Windows, MacOS, Linux, Android], SERVED),
-		(Chrome128, &[Windows, MacOS, Linux, Android], SERVED),
-		(Chrome127, &[Windows, MacOS, Linux, Android], SERVED),
-		(Chrome126, &[Windows, MacOS, Linux, Android], SERVED),
-		(Chrome124, &[Windows, MacOS, Linux, Android], SERVED),
+		(Chrome131, &[Windows, MacOS, Linux, Android], REFUSED),
+		(Chrome130, &[Windows, MacOS, Linux, Android], REFUSED),
+		(Chrome129, &[Windows, MacOS, Linux, Android], REFUSED),
+		(Chrome128, &[Windows, MacOS, Linux, Android], REFUSED),
+		(Chrome127, &[Windows, MacOS, Linux, Android], REFUSED),
+		(Chrome126, &[Windows, MacOS, Linux, Android], REFUSED),
+		(Chrome124, &[Windows, MacOS, Linux, Android], REFUSED),
 		(Edge148, &[Windows, MacOS], REFUSED),
 		(Edge147, &[Windows, MacOS], REFUSED),
 		(Edge146, &[Windows, MacOS], REFUSED),
 		(Edge145, &[Windows, MacOS], REFUSED),
-		(Edge134, &[Windows, MacOS], SERVED),
-		(Edge131, &[Windows, MacOS], SERVED),
-		(Edge127, &[Windows, MacOS], SERVED),
-		(Edge122, &[Windows, MacOS], SERVED),
+		(Edge134, &[Windows, MacOS], REFUSED),
+		(Edge131, &[Windows, MacOS], REFUSED),
+		(Edge127, &[Windows, MacOS], REFUSED),
+		(Edge122, &[Windows, MacOS], REFUSED),
 		(Firefox151, &[Windows, MacOS, Linux, Android], REFUSED),
 		(Firefox150, &[Windows, MacOS, Linux, Android], REFUSED),
 		(Firefox149, &[Windows, MacOS, Linux, Android], REFUSED),
 		(Firefox148, &[Windows, MacOS, Linux, Android], REFUSED),
 		(Firefox147, &[Windows, MacOS, Linux, Android], REFUSED),
 		// wreq-util has no macOS user agent for these two
-		(Firefox133, &[Windows, Linux, Android], SERVED),
-		(Firefox128, &[Windows, Linux], SERVED),
-		(FirefoxAndroid135, &[Android], SERVED),
+		(Firefox133, &[Windows, Linux, Android], REFUSED),
+		(Firefox128, &[Windows, Linux], REFUSED),
+		(FirefoxAndroid135, &[Android], REFUSED),
 		(Safari26_4, &[MacOS], SERVED),
 		(Safari26_3, &[MacOS], SERVED),
 		(Safari26_2, &[MacOS], SERVED),
@@ -139,30 +145,23 @@ const EMULATIONS: &[(Profile, &[Platform], u32)] = {
 		(SafariIpad26_2, &[IOS], SERVED),
 		(SafariIPad26, &[IOS], SERVED),
 		(SafariIPad18, &[IOS], SERVED),
-		(Opera131, &[Windows, MacOS], SERVED),
-		(Opera130, &[Windows, MacOS], SERVED),
-		(Opera129, &[Windows, MacOS], SERVED),
-		(Opera128, &[Windows, MacOS], SERVED),
-		(Opera127, &[Windows, MacOS], SERVED),
-		(Opera126, &[Windows, MacOS], SERVED),
-		(Opera125, &[Windows, MacOS], SERVED),
-		(Opera124, &[Windows, MacOS], SERVED),
+		(Opera131, &[Windows, MacOS], REFUSED),
+		(Opera130, &[Windows, MacOS], REFUSED),
+		(Opera129, &[Windows, MacOS], REFUSED),
+		(Opera128, &[Windows, MacOS], REFUSED),
+		(Opera127, &[Windows, MacOS], REFUSED),
+		(Opera126, &[Windows, MacOS], REFUSED),
+		(Opera125, &[Windows, MacOS], REFUSED),
+		(Opera124, &[Windows, MacOS], REFUSED),
 	]
 };
 
 /// Known-good fingerprints for the tests, checked by `test_probe_fingerprints`.
+/// Only Safari passes both JSON and GraphQL (probe, November 2026).
 const TEST_EMULATIONS: &[(Profile, &[Platform], u32)] = {
 	use Platform::*;
 	use Profile::*;
-	&[
-		(Chrome131, &[Windows, Android], SERVED),
-		(Edge134, &[Windows], SERVED),
-		(Firefox133, &[Linux], SERVED),
-		(Safari26_4, &[MacOS], SERVED),
-		(Safari18_5, &[MacOS], SERVED),
-		(SafariIos26_2, &[IOS], SERVED),
-		(Opera131, &[Windows, MacOS], SERVED),
-	]
+	&[(Safari26_4, &[MacOS], SERVED), (Safari18_5, &[MacOS], SERVED), (SafariIos26_2, &[IOS], SERVED)]
 };
 
 /// One browser emulation the client can use.
@@ -208,7 +207,7 @@ static EMULATION: AtomicUsize = AtomicUsize::new(usize::MAX);
 static LAST_REROLL: AtomicU64 = AtomicU64::new(0);
 const REROLL_COOLDOWN_SECS: u64 = 60;
 
-fn now_secs() -> u64 {
+pub(crate) fn now_secs() -> u64 {
 	SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
@@ -230,13 +229,28 @@ fn pick(weights: &[u32], current: usize) -> usize {
 	unreachable!("the draw is below the total weight")
 }
 
+/// Set by `--cacert`: the only CAs upstream TLS trusts.
+pub static CA_STORE: OnceLock<CertStore> = OnceLock::new();
+
+pub fn ca_store(pem: &[u8]) -> Result<CertStore, String> {
+	// An empty store would build fine and then fail every request.
+	if Certificate::stack_from_pem(pem).map_or(true, |certs| certs.is_empty()) {
+		return Err("no PEM certificate found".to_string());
+	}
+	CertStore::from_pem_stack(pem).map_err(|e| e.to_string())
+}
+
 fn client_for(profile: Profile, platform: Platform) -> WreqClient {
-	WreqClient::builder()
+	let builder = WreqClient::builder()
 		.emulation(Emulation::builder().profile(profile).platform(platform).build())
 		.redirect(Policy::none())
-		.dns_resolver(RedgifsIpv4Resolver(GaiResolver::new()))
-		.build()
-		.expect("Should always be able to build a client")
+		.dns_resolver(RedgifsIpv4Resolver);
+	match CA_STORE.get() {
+		Some(store) => builder.tls_cert_store(store.clone()),
+		None => builder,
+	}
+	.build()
+	.expect("Should always be able to build a client")
 }
 
 /// Builds a client with another, weighted random browser emulation.
@@ -287,18 +301,15 @@ pub static IPV6_ONLY: AtomicBool = AtomicBool::new(false);
 /// RedGifs binds its API token to the IP that fetched it, and a dual-stack host
 /// can connect over either IPv4 or IPv6. RedGifs hosts therefore resolve to IPv4
 /// only, unless Redlib runs IPv6-only or there is no IPv4 address.
-struct RedgifsIpv4Resolver(GaiResolver);
+struct RedgifsIpv4Resolver;
 
 impl Resolve for RedgifsIpv4Resolver {
 	fn resolve(&self, name: Name) -> Resolving {
 		let pin = !IPV6_ONLY.load(Ordering::Relaxed) && crate::redgifs::is_redgifs_domain(name.as_str());
-		let lookup = self.0.resolve(name);
+		let host = name.as_str().to_owned();
 		Box::pin(async move {
-			let addrs = lookup.await?;
-			if !pin {
-				return Ok(addrs);
-			}
-			Ok(Box::new(prefer_ipv4(addrs.collect()).into_iter()) as Addrs)
+			let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, 0)).await?.collect();
+			Ok(Box::new(if pin { prefer_ipv4(addrs) } else { addrs }.into_iter()) as Addrs)
 		})
 	}
 }
@@ -603,12 +614,28 @@ pub async fn proxy(req: HyperRequest<Body>, format: &str) -> Result<HyperRespons
 /// Makes a GET request to Reddit at `path`. By default, this will honor HTTP
 /// 3xx codes Reddit returns and will automatically redirect.
 pub(crate) fn reddit_get(path: String, quarantine: bool) -> Boxed<Result<WreqResponse, String>> {
-	request(&Method::GET, path, true, quarantine, REDDIT_URL_BASE, REDDIT_URL_BASE_HOST)
+	request(&Method::GET, path, true, quarantine, REDDIT_URL_BASE, REDDIT_URL_BASE_HOST, None)
+}
+
+pub(crate) fn reddit_get_as(path: String, token: String) -> Boxed<Result<WreqResponse, String>> {
+	request(&Method::GET, path, true, false, REDDIT_URL_BASE, REDDIT_URL_BASE_HOST, Some(token))
+}
+
+/// Session tokens leave out the anonymous device's `x-reddit-loid` and `x-reddit-session`.
+fn oauth_headers(headers: std::collections::HashMap<String, String>, token: Option<&str>) -> Vec<(String, String)> {
+	let Some(token) = token else {
+		return headers.into_iter().collect();
+	};
+	headers
+		.into_iter()
+		.filter(|(key, _)| !matches!(key.as_str(), "x-reddit-loid" | "x-reddit-session"))
+		.map(|(key, value)| if key == "Authorization" { (key, format!("Bearer {token}")) } else { (key, value) })
+		.collect()
 }
 
 /// Makes a HEAD request to Reddit at `path, using the short URL base. This will not follow redirects.
 fn reddit_short_head(path: String, quarantine: bool, base_path: &'static str, host: &'static str) -> Boxed<Result<WreqResponse, String>> {
-	request(&Method::HEAD, path, false, quarantine, base_path, host)
+	request(&Method::HEAD, path, false, quarantine, base_path, host, None)
 }
 
 /// Makes a request to Reddit. If `redirect` is `true`, `request_with_redirect`
@@ -621,6 +648,7 @@ fn request(
 	quarantine: bool,
 	base_path: &'static str,
 	host: &'static str,
+	token: Option<String>,
 ) -> Boxed<Result<WreqResponse, String>> {
 	// Build Reddit URL from path.
 	let url = format!("{base_path}{path}");
@@ -639,9 +667,7 @@ fn request(
 
 	{
 		let client = OAUTH_CLIENT.load_full();
-		for (key, value) in client.headers_map.clone() {
-			headers.push((key, value));
-		}
+		headers.extend(oauth_headers(client.headers_map.clone(), token.as_deref()));
 	}
 
 	// shuffle headers: https://github.com/redlib-org/redlib/issues/324
@@ -694,6 +720,7 @@ fn request(
 						quarantine,
 						base_path,
 						host,
+						token,
 					)
 					.await;
 				};
@@ -743,6 +770,50 @@ impl IntoHyperResponse for WreqResponse {
 mod tests {
 	use super::*;
 	use {crate::config::get_setting, sealed_test::prelude::*};
+
+	const TEST_CA: &str = "-----BEGIN CERTIFICATE-----\n\
+MIIBUDCB+KADAgECAhRED88nDZthjUlD/IIXaY8MNRk21TAKBggqhkjOPQQDAjAP\n\
+MQ0wCwYDVQQDDAR0ZXN0MB4XDTI2MTExNDIwNTU0N1oXDTM2MTExMTIwNTU0N1ow\n\
+DzENMAsGA1UEAwwEdGVzdDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABH7o5Su4\n\
+etzvDuOqBYIWTtzao5kU1TpntVypPI3eurgaViAPt0LxYCwWHcsngqme6KiKR7dd\n\
+DJCEZ8+eFSpvw/qjMjAwMB0GA1UdDgQWBBTKAS2aqFF5erv/3/tcpuuw2B2DIzAP\n\
+BgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0cAMEQCICp94OaVVBYIXxrP3b/X\n\
+grOg7/TIT6QE0pDX4NMn6NqkAiARp8TS/g6Pmz3BaKRf5UH/7ifLPrQ9z+rk+LT3\n\
++puoPQ==\n\
+-----END CERTIFICATE-----\n\
+";
+
+	#[test]
+	fn test_ca_store_needs_a_certificate() {
+		assert!(ca_store(TEST_CA.as_bytes()).is_ok());
+		assert!(ca_store(b"").is_err());
+		assert!(ca_store(b"not a certificate\n").is_err());
+		assert!(ca_store(b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n").is_err());
+	}
+
+	#[test]
+	fn test_session_tokens_leave_the_anonymous_device_out() {
+		let anonymous = std::collections::HashMap::from([
+			("Authorization".to_string(), "Bearer anonymous".to_string()),
+			("x-reddit-loid".to_string(), "loid".to_string()),
+			("x-reddit-session".to_string(), "session".to_string()),
+			("User-Agent".to_string(), "Reddit/Version".to_string()),
+		]);
+		let mut session = oauth_headers(anonymous.clone(), Some("mine"));
+		session.sort();
+		assert_eq!(
+			session,
+			[
+				("Authorization".to_string(), "Bearer mine".to_string()),
+				("User-Agent".to_string(), "Reddit/Version".to_string())
+			]
+		);
+		let mut plain = oauth_headers(anonymous.clone(), None);
+		plain.sort();
+		let mut expected: Vec<_> = anonymous.into_iter().collect();
+		expected.sort();
+		assert_eq!(plain, expected);
+	}
 
 	#[test]
 	fn test_prefer_ipv4_keeps_ipv6_without_ipv4() {
@@ -1056,13 +1127,56 @@ mod tests {
 		("ok".into(), json, gql)
 	}
 
+	/// What Reddit's web host answers `path` with the session `cookie`, as `cookied-json` asks.
+	/// Waits out one 429 before giving up on it.
+	async fn probe_session(client: &WreqClient, cookie: &str, path: &str) -> String {
+		for attempt in 0..2 {
+			let res = match client.get(format!("{ALTERNATIVE_REDDIT_URL_BASE}{path}")).header(wreq_header::COOKIE, cookie).send().await {
+				Ok(res) => res,
+				Err(e) => return format!("failed: {e}"),
+			};
+			let status = res.status().as_u16();
+			if status == 429 && attempt == 0 {
+				let reset = res.headers().get("x-ratelimit-reset").and_then(|v| v.to_str().ok()?.parse::<f64>().ok());
+				tokio::time::sleep(std::time::Duration::from_secs_f64(reset.unwrap_or(60.0).min(600.0) + 1.0)).await;
+				continue;
+			}
+			let content_type = res.headers().get(wreq_header::CONTENT_TYPE).map(|v| v.as_bytes().to_vec());
+			let body = res.bytes().await.unwrap_or_default();
+			tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+			return if is_fingerprint_block(status, content_type.as_deref(), &body) {
+				"blocked".to_string()
+			} else if status == 200 && serde_json::from_slice::<serde_json::Value>(&body).is_ok() {
+				"ok".to_string()
+			} else {
+				format!("{status}")
+			};
+		}
+		"429".to_string()
+	}
+
 	/// Fails when a fingerprint the tests use is blocked.
 	#[test]
 	#[ignore = "live: probes every fingerprint, run with --ignored"]
 	fn test_probe_fingerprints() {
 		use std::fmt::Write;
 		let tested: Vec<(String, String)> = flatten(TEST_EMULATIONS).iter().map(|f| (format!("{:?}", f.profile), format!("{:?}", f.platform))).collect();
-		let mut table = String::from("| profile | platform | weight | token | json | gql | tests |\n|---|---|---|---|---|---|---|\n");
+		let session = session_cookies().into_iter().next();
+		let legend = format!(
+			"Columns:\n\
+			- weight: how often prod picks it (served = normal, refused = rarely)\n\
+			- token: anonymous app token from `oauth.reddit.com` (Android app login)\n\
+			- json: anonymous `{REDDIT_URL_BASE}/r/rust/hot.json` with that token (`json` backend)\n\
+			- gql: anonymous GraphQL `SubredditInfoByName` (`gql` backend)\n\
+			- s-list, s-post: `{ALTERNATIVE_REDDIT_URL_BASE}` `/r/rust/hot.json` and a post's `.json` with session {} (`cookied-json` backend)\n\
+			- s-sub, s-user: same with `/r/rust/about.json` and `/user/spez/about.json`, only for fingerprints the tests use\n\
+			- tests: in `TEST_EMULATIONS`, the fingerprints the test suite draws from\n\n\
+			Values: ok = the expected JSON; blocked = Reddit's \"blocked by network security\" page; a number = that HTTP status without the expected JSON; failed = no answer; - = not probed\n",
+			session.as_ref().map_or("(none set, not probed)".to_string(), |(label, _)| label.clone()),
+		);
+		let header = "| profile | platform | weight | token | json | gql | s-list | s-post | s-sub | s-user | tests |\n|---|---|---|---|---|---|---|---|---|---|---|\n";
+		println!("{legend}\n{header}");
+		let mut table = String::from(header);
 		let mut broken = Vec::new();
 		let mut surprises = Vec::new();
 		block_on_shared(async {
@@ -1071,19 +1185,33 @@ mod tests {
 				let (token, json, gql) = probe(fingerprint.profile, fingerprint.platform).await;
 				let weight = if fingerprint.weight == SERVED { "served" } else { "refused" };
 				let in_tests = tested.contains(&(profile.clone(), platform.clone()));
-				let row = format!("| {profile} | {platform} | {weight} | {token} | {json} | {gql} | {} |", if in_tests { "yes" } else { "" });
+				let [mut list, mut post, mut sub, mut user] = ["-".to_string(), "-".to_string(), "-".to_string(), "-".to_string()];
+				if let Some((_, cookie)) = &session {
+					let client = client_for(fingerprint.profile, fingerprint.platform);
+					list = probe_session(&client, cookie, "/r/rust/hot.json?raw_json=1&limit=1").await;
+					post = probe_session(&client, cookie, "/r/redditdev/comments/1wubcvf.json?raw_json=1&limit=1").await;
+					if in_tests {
+						sub = probe_session(&client, cookie, "/r/rust/about.json?raw_json=1").await;
+						user = probe_session(&client, cookie, "/user/spez/about.json?raw_json=1").await;
+					}
+				}
+				let row = format!(
+					"| {profile} | {platform} | {weight} | {token} | {json} | {gql} | {list} | {post} | {sub} | {user} | {} |",
+					if in_tests { "yes" } else { "" }
+				);
 				println!("{row}");
 				writeln!(table, "{row}").unwrap();
-				if in_tests && json != "ok" {
+				if in_tests && (json != "ok" || gql != "ok") {
 					broken.push(format!("{profile} on {platform}"));
 				}
 				// a failed token or request says nothing about the weight
-				if (json == "ok" || json == "blocked") && (fingerprint.weight == SERVED) != (json == "ok") {
-					surprises.push(format!("{profile} on {platform} ({weight}, json {json})"));
+				let answered = |v: &str| v == "ok" || v == "blocked" || v == "403";
+				if answered(&json) && answered(&gql) && (fingerprint.weight == SERVED) != (json == "ok" && gql == "ok") {
+					surprises.push(format!("{profile} on {platform} ({weight}, json {json}, gql {gql})"));
 				}
 			}
 		});
-		let mut summary = format!("## Fingerprints\n\n{table}\n");
+		let mut summary = format!("## Fingerprints\n\n{legend}\n{table}\n");
 		if !surprises.is_empty() {
 			writeln!(summary, "Weight doesn't match the answer: {}\n", surprises.join(", ")).unwrap();
 		}

@@ -15,49 +15,79 @@
 	<div id="settings">
 		<form action="/settings" method="POST">
 			<div class="prefs">
-				<fieldset>
-					<legend>Appearance</legend>
-					<div class="prefs-group">
-						<label for="theme">Theme:</label>
-						<select name="theme" id="theme">
-							{{ utils::options(prefs.theme, prefs.available_themes, "system") }}
-						</select>
-					</div>
-				</fieldset>
-				<fieldset>
-					<legend>Interface</legend>
-					<div class="prefs-group">
-						<label for="remove_default_feeds">Remove default feeds</label>
-						<input type="hidden" value="off" name="remove_default_feeds">
-						<input type="checkbox" name="remove_default_feeds" id="remove_default_feeds" {% if
-							prefs.remove_default_feeds=="on" %}checked{% endif %}>
-					</div>
-					<div class="prefs-group">
-						<label for="front_page">Front page:</label>
-						<select name="front_page" id="front_page">
-							{{ utils::options(prefs.front_page, ["default", "popular", "all"], "default") }}
-						</select>
-					</div>
-					<div class="prefs-group">
-						<label for="layout">Layout:</label>
-						<select name="layout" id="layout">
-							{{ utils::options(prefs.layout, ["card", "clean", "compact"], "card") }}
-						</select>
-					</div>
-					<div class="prefs-group">
-						<label for="wide">Wide UI:</label>
-						<input type="hidden" value="off" name="wide">
-						<input type="checkbox" name="wide" id="wide" {% if prefs.wide=="on" %}checked{% endif %}>
-					</div>
-					<div class="prefs-group">
-						<label for="geo_filter">Geo Filter:</label>
-						<select name="geo_filter" id="geo_filter">
-							{% for (code, label) in self::GEO_FILTERS %}
-								<option value="{{ code }}" {% if prefs.geo_filter == code.to_string() %}selected{% endif %}>{{ label }}</option>
-							{% endfor %}
-						</select>
-					</div>
-				</fieldset>
+			    <fieldset>
+			        <legend>Appearance</legend>
+			    	<div class="prefs-group">
+			    		<label for="theme">Theme:</label>
+			    		<select name="theme" id="theme">
+			    		    {% for value in prefs.available_themes %}
+			    		        <option value="{{ value }}" {% if prefs.theme == value.to_string() || (prefs.theme == "" && value == "system") %}selected{% endif %}>
+			    		            {{ crate::utils::theme_label(value) }}
+			    		        </option>
+			    		    {% endfor %}
+			    		</select>
+			    	</div>
+			        <div class="prefs-group system_theme">
+			            <label for="light_theme">Light theme:</label>
+			            <select name="light_theme" id="light_theme">
+			                <option value="" {% if prefs.light_theme == "" %}selected{% endif %}>Default</option>
+			                {% for value in prefs.available_themes %}
+			                    {% if value != "system" %}
+			                        <option value="{{ value }}" {% if prefs.light_theme == value.to_string() %}selected{% endif %}>
+			                            {{ crate::utils::theme_label(value) }}
+			                        </option>
+			                    {% endif %}
+			                {% endfor %}
+			            </select>
+			        </div>
+			        <div class="prefs-group system_theme">
+			            <label for="dark_theme">Dark theme:</label>
+			            <select name="dark_theme" id="dark_theme">
+			                <option value="" {% if prefs.dark_theme == "" %}selected{% endif %}>Default</option>
+			                {% for value in prefs.available_themes %}
+			                    {% if value != "system" %}
+			                        <option value="{{ value }}" {% if prefs.dark_theme == value.to_string() %}selected{% endif %}>
+			                            {{ crate::utils::theme_label(value) }}
+			                        </option>
+			                    {% endif %}
+			                {% endfor %}
+			            </select>
+			        </div>
+			    </fieldset>
+			    <fieldset>
+			    	<legend>Interface</legend>
+			    	<div class="prefs-group">
+			    		<label for="remove_default_feeds">Remove default feeds</label>
+			    		<input type="hidden" value="off" name="remove_default_feeds">
+			    		<input type="checkbox" name="remove_default_feeds" id="remove_default_feeds" {% if
+			    			prefs.remove_default_feeds=="on" %}checked{% endif %}>
+			    	</div>
+			    	<div class="prefs-group">
+			    		<label for="front_page">Front page:</label>
+			    		<select name="front_page" id="front_page">
+			    			{{ utils::options(prefs.front_page, ["default", "popular", "all"], "default") }}
+			    		</select>
+			    	</div>
+			    	<div class="prefs-group">
+			    		<label for="layout">Layout:</label>
+			    		<select name="layout" id="layout">
+			    			{{ utils::options(prefs.layout, ["card", "clean", "compact"], "card") }}
+			    		</select>
+			    	</div>
+			    	<div class="prefs-group">
+			    		<label for="wide">Wide UI:</label>
+			    		<input type="hidden" value="off" name="wide">
+			    		<input type="checkbox" name="wide" id="wide" {% if prefs.wide=="on" %}checked{% endif %}>
+			    	</div>
+			    	<div class="prefs-group">
+			    		<label for="geo_filter">r/Popular region:</label>
+			    		<select name="geo_filter" id="geo_filter">
+			    			{% for (code, label) in self::GEO_FILTERS %}
+			    				<option value="{{ code }}" {% if prefs.geo_filter == code.to_string() %}selected{% endif %}>{{ label }}</option>
+			    			{% endfor %}
+			    		</select>
+			    	</div>
+			    </fieldset>
 				<fieldset>
 					<legend>Content</legend>
 					<div class="prefs-group">
@@ -221,7 +251,8 @@
 		<br/>
 		<div>
 			<script src="/copy.js?v={{ crate::utils::short_git_hash() }}"></script>
-			<label for="bincode_str">Or, export/import here (be sure to save first):</label>
+		    <script src="/themePreview.js?v={{ crate::utils::short_git_hash() }}"></script>
+		    <label for="bincode_str">Or, export/import here (be sure to save first):</label>
 			<br/>
 			<input type="text" id="bincode_str" name="bincode_str"
 				value="{% match prefs.to_bincode_str() %}{% when Ok with (bincode_str) %}{{ bincode_str }}{% when Err with (err) %}Error: {{ err }}{% endmatch %}"

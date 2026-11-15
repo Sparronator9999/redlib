@@ -56,8 +56,13 @@
 						<p class="post_header">
 							<a class="post_subreddit" href="/r/{{ post.community }}">{{ post.community }}</a>
 							<span class="dot">&bull;</span>
-							<a class="post_author {{ post.author.distinguished }}" href="/u/{{ post.author.name }}">u/{{ post.author.name }}</a>
-							<span class="dot">&bull;</span>
+						    {% if post.author.name != "[deleted]" %}
+						        <a class="post_author {{ post.author.distinguished }}" href="/u/{{ post.author.name }}">u/{{ post.author.name }}</a>
+						    {% else %}
+						        <span class="post_author {{ post.author.distinguished }}">u/[deleted]</span>
+						    {% endif %}
+						    {% if post.author.advertiser %}<small class="author_badge" title="Posted with Reddit's ad tools">Advertiser</small>{% endif %}
+						    <span class="dot">&bull;</span>
 							<span class="created" title="{{ post.created }}">{{ post.rel_time }}</span>
 							{% if !post.awards.is_empty() && prefs.hide_awards != "on" %}
 								{% for award in post.awards.clone() %}

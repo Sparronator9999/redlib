@@ -92,12 +92,16 @@
 						<summary id="subreddit_label">Subreddit</summary>
 						{% if sub.wiki %}
 							<div id="top">
-								<div>Posts</div>
+								<a href="/r/{{ sub.name }}" class="active">Posts</a>
 								<a href="/r/{{ sub.name }}/wiki/index">Wiki</a>
 							</div>
 						{% endif %}
 						<div id="sub_meta">
-							<img loading="lazy" id="sub_icon" src="{{ sub.icon }}" alt="Icon for r/{{ sub.name }}">
+							{% if sub.icon.is_empty() %}
+								<div id="sub_icon" class="default_sub_icon" role="img" aria-label="Icon for r/{{ sub.name }}">r/</div>
+							{% else %}
+								<img loading="lazy" id="sub_icon" src="{{ sub.icon }}" alt="Icon for r/{{ sub.name }}">
+							{% endif %}
 							<h1 id="sub_title">{{ sub.title }}</h1>
 							<p id="sub_name">r/{{ sub.name }}</p>
 							<p id="sub_description">{{ sub.description }}</p>
@@ -106,10 +110,18 @@
 									<label>Members</label>
 									<div title="{{ sub.members.1 }}">{{ sub.members.0 }}</div>
 								</div>
-								<div id="sub_active">
-									<label>Active</label>
-									<div title="{{ sub.active.1 }}">{{ sub.active.0 }}</div>
+								{% if let Some(visitors) = sub.weekly_visitors %}
+								<div id="sub_visitors">
+									<label title="Weekly visitors">Visitors</label>
+									<div title="{{ visitors.1 }} weekly visitors">{{ visitors.0 }}</div>
 								</div>
+								{% endif %}
+								{% if let Some(contributions) = sub.weekly_contributions %}
+								<div id="sub_contributions">
+									<label title="Weekly posts and comments">Contributions</label>
+									<div title="{{ contributions.1 }} weekly contributions">{{ contributions.0 }}</div>
+								</div>
+								{% endif %}
 							</div>
 							<div id="sub_actions">
 								<div id="sub_subscription">
@@ -143,11 +155,93 @@
 								{% endif %}
 							</div>
 					</details>
-					{% if !sub.info.is_empty() %}
+					{% if !sub.widgets.is_empty() || !sub.info.is_empty() %}
 						<details class="panel" id="sidebar">
 							<summary id="sidebar_label">Sidebar</summary>
 							<div id="sidebar_contents">
-								{{ sub.info|safe }}
+								{% if sub.widgets.is_empty() %}
+									{{ sub.info|safe }}
+								{% endif %}
+								{% for widget in sub.widgets %}
+									{% if widget.title().is_empty() %}
+										<div class="widget">
+									{% else %}
+										<details class="widget"{% if widget.starts_open() %} open{% endif %}>
+											<summary class="widget_title">{{ widget.title() }}</summary>
+									{% endif %}
+									{% match widget %}
+									{% when Widget::Text with { html, .. } %}
+										{{ html|safe }}
+									{% when Widget::Rules with { rules, .. } %}
+										{% for (name, description) in rules %}
+											{% if description.is_empty() %}
+												<div class="widget_rule widget_rule_plain">{{ loop.index }}. {{ name }}</div>
+											{% else %}
+												<details class="widget_rule">
+													<summary>{{ loop.index }}. {{ name }}</summary>
+													{{ description|safe }}
+												</details>
+											{% endif %}
+										{% endfor %}
+									{% when Widget::Communities with { communities, more, .. } %}
+										<ul class="widget_communities">
+											{% for community in communities %}
+												<li>
+													<a href="{{ community.url }}">
+														{% if community.icon.is_empty() %}<span class="default_sub_icon" aria-hidden="true">r/</span>{% else %}<img loading="lazy" src="{{ community.icon }}" alt="">{% endif %}
+														<span>r/{{ community.name }}</span>
+													</a>
+													<span class="widget_members" title="{{ community.subscribers.1 }} members">{{ community.subscribers.0 }}</span>
+												</li>
+											{% endfor %}
+										</ul>
+										{% if !more.is_empty() %}
+											<details class="widget_more">
+												<summary>Show {{ more.len() }} more</summary>
+												<ul class="widget_communities">
+													{% for community in more %}
+														<li>
+															<a href="{{ community.url }}">
+																{% if community.icon.is_empty() %}<span class="default_sub_icon" aria-hidden="true">r/</span>{% else %}<img loading="lazy" src="{{ community.icon }}" alt="">{% endif %}
+																<span>r/{{ community.name }}</span>
+															</a>
+															<span class="widget_members" title="{{ community.subscribers.1 }} members">{{ community.subscribers.0 }}</span>
+														</li>
+													{% endfor %}
+												</ul>
+											</details>
+										{% endif %}
+									{% when Widget::Image with { url, link, .. } %}
+										{% match link %}
+										{% when Some(link) %}<a href="{{ link }}"><img loading="lazy" class="widget_image" src="{{ url }}" alt=""></a>
+										{% when None %}<img loading="lazy" class="widget_image" src="{{ url }}" alt="">
+										{% endmatch %}
+									{% when Widget::Links with { links, .. } %}
+										<ul class="widget_links">
+											{% for link in links %}
+												<li>
+													{% if link.children.is_empty() %}
+														<a href="{{ link.url }}">{{ link.text }}</a>
+													{% else %}
+														<details class="widget_submenu">
+															<summary>{{ link.text }}</summary>
+															<ul>
+																{% for (text, url) in link.children %}
+																	<li><a href="{{ url }}">{{ text }}</a></li>
+																{% endfor %}
+															</ul>
+														</details>
+													{% endif %}
+												</li>
+											{% endfor %}
+										</ul>
+									{% endmatch %}
+									{% if widget.title().is_empty() %}
+										</div>
+									{% else %}
+										</details>
+									{% endif %}
+								{% endfor %}
 								{# <hr>
 								<h2>Moderators</h2>
 								<br>

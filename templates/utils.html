@@ -83,12 +83,19 @@
 			</span>
 			<a class="post_subreddit" href="/r/{{ post.community }}">r/{{ post.community }}</a>
 			<span class="dot">&bull;</span>
-			<a class="post_author {{ post.author.distinguished }}" href="/user/{{ post.author.name }}">u/{{ post.author.name }}</a>
+			{% if post.author.name != "[deleted]" %}
+				<a class="post_author {{ post.author.distinguished }}" href="/user/{{ post.author.name }}">u/{{ post.author.name }}</a>
+			{% else %}
+				<span class="post_author {{ post.author.distinguished }}">u/[deleted]</span>
+			{% endif %}
+			{% if post.author.advertiser %}<small class="author_badge" title="Posted with Reddit's ad tools">Advertiser</small>{% endif %}
 			{% if post.author.flair.flair_parts.len() > 0 %}
 				<small class="author_flair">{{ render_flair(post.author.flair.flair_parts) }}</small>
 			{% endif %}
-			<span class="dot">&bull;</span>
-			<span class="created" title="{{ post.created }}">{{ post.rel_time }}</span>
+			{% if !post.rel_time.is_empty() %}
+				<span class="dot">&bull;</span>
+				<span class="created" title="{{ post.created }}">{{ post.rel_time }}</span>
+			{% endif %}
 			{% if !post.awards.is_empty() && prefs.hide_awards != "on" %}
 				<span class="dot">&bull;</span>
 				<span class="awards">
@@ -131,7 +138,7 @@
 			{% if prefs.use_hls == "on" && !post.media.alt_url.is_empty() %}
 				<script src="/hls.min.js?v={{ crate::utils::short_git_hash() }}"></script>
 				<div class="post_media_content">
-					<video class="post_media_video short {% if prefs.autoplay_videos == "on" %}hls_autoplay{% endif %}" {% if post.media.width > 0 && post.media.height > 0 %}width="{{ post.media.width }}" height="{{ post.media.height }}"{% endif %} poster="{{ post.media.poster }}" preload="none" controls{% if prefs.autoplay_videos == "on" %} muted{% endif %}>
+					<video class="post_media_video short {% if prefs.autoplay_videos == "on" %}hls_autoplay{% endif %}" {% if post.media.width > 0 && post.media.height > 0 %}width="{{ post.media.width }}" height="{{ post.media.height }}" style="--w: {{ post.media.width }}; --h: {{ post.media.height }}"{% endif %} poster="{{ post.media.poster }}" preload="none" controls{% if prefs.autoplay_videos == "on" %} muted{% endif %}>
 						<source src="{{ post.media.alt_url }}" type="application/vnd.apple.mpegurl"/>
 						<source src="{{ post.media.url }}" type="video/mp4"/>
 					</video>
@@ -252,9 +259,16 @@
 			{% endif -%}
 			<a class="post_subreddit" href="/{{ community }}">{{ community }}</a>
 			<span class="dot">&bull;</span>
-			<a class="post_author {{ post.author.distinguished }}" href="/u/{{ post.author.name }}">u/{{ post.author.name }}</a>
-			<span class="dot">&bull;</span>
-			<span class="created" title="{{ post.created }}">{{ post.rel_time }}</span>
+			{% if post.author.name != "[deleted]" %}
+				<a class="post_author {{ post.author.distinguished }}" href="/u/{{ post.author.name }}">u/{{ post.author.name }}</a>
+			{% else %}
+				<span class="post_author {{ post.author.distinguished }}">u/[deleted]</span>
+			{% endif %}
+			{% if post.author.advertiser %}<small class="author_badge" title="Posted with Reddit's ad tools">Advertiser</small>{% endif %}
+			{% if !post.rel_time.is_empty() %}
+				<span class="dot">&bull;</span>
+				<span class="created" title="{{ post.created }}">{{ post.rel_time }}</span>
+			{% endif %}
 			{% if !post.awards.is_empty() && prefs.hide_awards != "on" %}
 				{% for award in post.awards.clone() %}
 					<span class="award" title="{{ award.name }}">
@@ -281,19 +295,19 @@
 			</div>
 		{% else if (prefs.layout.is_empty() || prefs.layout == "card") && post.post_type == "gif" %}
 			<div class="post_media_content">
-				<video class="post_media_video short post_media_gif" src="{{ post.media.url }}" {% if post.media.width > 0 && post.media.height > 0 %}width="{{ post.media.width }}" height="{{ post.media.height }}"{% endif %} poster="{{ post.media.poster }}" autoplay muted loop playsinline><a href={{ post.media.url }}>GIF</a></video>
+				<video class="post_media_video short post_media_gif" src="{{ post.media.url }}" {% if post.media.width > 0 && post.media.height > 0 %}width="{{ post.media.width }}" height="{{ post.media.height }}" style="--w: {{ post.media.width }}; --h: {{ post.media.height }}"{% endif %} poster="{{ post.media.poster }}" autoplay muted loop playsinline><a href={{ post.media.url }}>GIF</a></video>
 			</div>
 		{% else if (prefs.layout.is_empty() || prefs.layout == "card") && post.post_type == "video" %}
 			{% if prefs.use_hls == "on" && !post.media.alt_url.is_empty() %}
 				<div class="post_media_content">
-					<video class="post_media_video short{% if prefs.autoplay_videos == "on" %} hls_autoplay{% endif %}" {% if post.media.width > 0 && post.media.height > 0 %}width="{{ post.media.width }}" height="{{ post.media.height }}"{% endif %} poster="{{ post.media.poster }}" controls preload="none">
+					<video class="post_media_video short{% if prefs.autoplay_videos == "on" %} hls_autoplay{% endif %}" {% if post.media.width > 0 && post.media.height > 0 %}width="{{ post.media.width }}" height="{{ post.media.height }}" style="--w: {{ post.media.width }}; --h: {{ post.media.height }}"{% endif %} poster="{{ post.media.poster }}" controls preload="none"{% if prefs.autoplay_videos == "on" %} muted{% endif %}>
 						<source src="{{ post.media.alt_url }}" type="application/vnd.apple.mpegurl"/>
 						<source src="{{ post.media.url }}" type="video/mp4"/>
 					</video>
 				</div>
 			{% else %}
 				<div class="post_media_content">
-					<video class="post_media_video short" src="{{ post.media.url }}" {% if post.media.width > 0 && post.media.height > 0 %}width="{{ post.media.width }}" height="{{ post.media.height }}"{% endif %} poster="{{ post.media.poster }}" preload="none" controls {% if prefs.autoplay_videos == "on" %}autoplay muted{% endif %}><a href={{ post.media.url }}>Video</a></video>
+					<video class="post_media_video short" src="{{ post.media.url }}" {% if post.media.width > 0 && post.media.height > 0 %}width="{{ post.media.width }}" height="{{ post.media.height }}" style="--w: {{ post.media.width }}; --h: {{ post.media.height }}"{% endif %} poster="{{ post.media.poster }}" preload="none" controls {% if prefs.autoplay_videos == "on" %}autoplay muted{% endif %}><a href={{ post.media.url }}>Video</a></video>
 				</div>
 				{{ render_hls_notification(format!("{}%23{}", &self.url[1..].replace("&", "%26").replace("+", "%2B"), post.id)) }}
 			{% endif %}

@@ -489,6 +489,135 @@ aside {
 #sidebar {
 	margin-top: 10px;
 }
+
+/* New Reddit's sidebar widgets: one box per widget, titled ones fold */
+/* full width even with every box closed: the panel centres its children,
+   which shrinks the contents to their widest title */
+#sidebar {
+    align-items: stretch;
+}
+
+#sidebar > summary {
+    text-align: center;
+}
+
+.widget + .widget {
+    margin-top: 12px;
+    padding-top: 12px;
+    border-top: 1px solid var(--highlighted);
+}
+
+.widget_title {
+    font-size: 14px;
+    font-weight: bold;
+    text-transform: uppercase;
+    color: var(--text);
+    cursor: pointer;
+}
+
+.widget[open] > .widget_title {
+    margin-bottom: 8px;
+}
+
+/* links red like everywhere else; the titles above are white */
+.widget a,
+.widget .md a,
+.widget .md a * {
+    color: var(--accent);
+}
+
+/* the marker hangs in the left padding, so long rules wrap under their text
+   and descriptions line up with it */
+.widget_rule {
+    padding: 8px 0 8px 1.2em;
+}
+
+.widget_rule > summary {
+    list-style-position: outside;
+}
+
+/* rules without a description get the same marker, unseen, so all rule
+   numbers line up */
+.widget_rule_plain {
+    display: list-item;
+    list-style: disclosure-closed outside;
+}
+
+.widget_rule_plain::marker {
+    color: transparent;
+}
+
+.widget_rule > .md {
+    margin-top: 6px;
+}
+
+.widget_links {
+    list-style: none;
+    padding: 0;
+}
+
+/* compact community rows: icon, name, members on the right */
+.widget_communities {
+    list-style: none;
+    padding: 0;
+}
+
+.widget_communities li {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 3px 0;
+}
+
+.widget_communities a {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+
+.widget_communities img,
+.widget_communities .default_sub_icon {
+    width: 24px;
+    height: 24px;
+    border-radius: 100%;
+    flex-shrink: 0;
+}
+
+.widget_communities .default_sub_icon {
+    font-size: 10px;
+}
+
+.widget_members {
+    color: var(--visited);
+    font-size: 13px;
+    flex-shrink: 0;
+}
+
+.widget_more > summary {
+    padding: 4px 0;
+}
+
+/* link boxes: plain links, one per line */
+.widget_links > li {
+    padding: 3px 0;
+}
+
+.widget_submenu ul {
+    list-style: none;
+    padding: 4px 0 0 16px;
+}
+
+.widget_submenu li {
+    padding: 2px 0;
+}
+
+.widget_image {
+    max-width: 100%;
+    border-radius: 5px;
+}
 #sidebar_label,
 #subreddit_label {
 	padding: 10px;
@@ -503,6 +632,24 @@ aside {
 	border-radius: 100%;
 	padding: 10px;
 	margin: 10px;
+}
+
+/* Reddit's generic "r/" icon for subreddits without their own */
+.default_sub_icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    border-radius: 100%;
+    background: var(--highlighted);
+    background-clip: content-box;
+    color: var(--text);
+    font-weight: bold;
+}
+
+#sub_icon.default_sub_icon {
+    box-sizing: content-box;
+    font-size: 40px;
 }
 
 #user_title,
@@ -532,7 +679,8 @@ aside {
 #sub_actions,
 #user_actions,
 #sub_members,
-#sub_active,
+#sub_visitors,
+#sub_contributions,
 #user_karma,
 #user_created {
 	display: -webkit-flex;
@@ -541,7 +689,8 @@ aside {
 #user,
 #sub_meta,
 #sub_members,
-#sub_active,
+#sub_visitors,
+#sub_contributions,
 #user_karma,
 #user_created {
 	-webkit-flex-direction: column;
@@ -550,7 +699,8 @@ aside {
 	align-items: center;
 }
 #sub_members label,
-#sub_active label,
+#sub_visitors label,
+#sub_contributions label,
 #user_karma label,
 #user_created label {
 	color: var(--accent);
@@ -699,7 +849,7 @@ aside {
 	line-height: 35px;
 }
 
-#top > div {
+#top > .active {
 	border-bottom: 2px solid var(--text);
 }
 
@@ -1135,10 +1285,15 @@ summary,
 	margin-right: 10px;
 }
 
-.search_subreddit_left img {
+.search_subreddit_left img,
+.search_subreddit_left .default_sub_icon {
 	width: 35px;
 	height: 35px;
 	border-radius: 100%;
+}
+
+.search_subreddit_left .default_sub_icon {
+    font-size: 14px;
 }
 
 .search_subreddit_right {
@@ -1327,6 +1482,17 @@ a.search_subreddit:hover .search_subreddit_name {
 	font-weight: bold;
 }
 
+/* Not `.advertiser`: EasyList hides that class */
+.author_badge {
+    color: var(--accent);
+    border: 1px solid var(--accent);
+    padding: 1px 4px;
+    font-size: 11px;
+    border-radius: 5px;
+    font-weight: bold;
+    vertical-align: middle;
+}
+
 .spoiler {
 	color: var(--spoiler);
 	border: 1px solid var(--spoiler);
@@ -1351,6 +1517,12 @@ a.search_subreddit:hover .search_subreddit_name {
 	height: auto;
 	display: block;
 	margin: auto;
+}
+
+/* Size from the attributes, not the poster: WebKit drops the poster's size when playback starts and the posts below jump under the finger */
+.post_media_video[style] {
+    aspect-ratio: var(--w) / var(--h);
+    width: min(var(--w) * 1px, 512px * var(--w) / var(--h));
 }
 
 .post_media_image.short svg,
@@ -1944,6 +2116,11 @@ a.search_subreddit:hover .search_subreddit_name {
 	margin-top: 7px;
 }
 
+/* Only the System theme follows the browser's light or dark scheme */
+fieldset:not(:has(#theme option[value="system"]:checked)) .system_theme {
+	display: none;
+}
+
 .prefs .prefs-group > *:not(:last-child) {
 	margin-right: 1ch;
 }
@@ -2192,6 +2369,14 @@ th {
 	text-align: left;
 	white-space: pre-wrap;
 	word-break: break-all;
+}
+#error .error_subreddits {
+    list-style: none;
+    padding: 0;
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 6px 14px;
 }
 #error .error_links {
 	opacity: 0.85;

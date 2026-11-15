@@ -109,6 +109,8 @@ pub struct Author {
 	pub name: String,
 	pub flair: Flair,
 	pub distinguished: String,
+	/// Posted from Reddit's ads platform, or the advertiser OP of such a post
+	pub advertiser: bool,
 }
 
 #[derive(Serialize)]
@@ -430,6 +432,7 @@ impl Post {
 						foreground_color: val(post, "author_flair_text_color"),
 					},
 					distinguished: val(post, "distinguished"),
+					advertiser: data["is_created_from_ads_ui"] == true,
 				},
 				score: if data["hide_score"].as_bool().unwrap_or_default() {
 					("\u{2022}".to_string(), "Hidden".to_string())
@@ -578,6 +581,8 @@ pub struct ErrorTemplate {
 	pub reddit_url: String,
 	/// Show instance hosts how to get past Reddit's block.
 	pub blocked: bool,
+	/// Subreddits of a combined feed Reddit blocked, linked one by one.
+	pub subreddits: Vec<String>,
 	pub prefs: Preferences,
 	pub url: String,
 }
@@ -624,6 +629,55 @@ pub struct User {
 	pub nsfw: bool,
 }
 
+/// A box of the sidebar new Reddit shows, from `/r/<sub>/api/widgets`.
+pub enum Widget {
+	Text {
+		title: String,
+		html: String,
+	},
+	/// Rules as (title, description HTML).
+	Rules {
+		title: String,
+		rules: Vec<(String, String)>,
+	},
+	/// Long lists show the first few, the rest behind "Show N more".
+	Communities {
+		title: String,
+		communities: Vec<crate::search::Subreddit>,
+		more: Vec<crate::search::Subreddit>,
+	},
+	Image {
+		title: String,
+		url: String,
+		link: Option<String>,
+	},
+	/// A link menu or button box.
+	Links {
+		title: String,
+		links: Vec<Link>,
+	},
+}
+
+impl Widget {
+	pub fn title(&self) -> &str {
+		match self {
+			Self::Text { title, .. } | Self::Rules { title, .. } | Self::Communities { title, .. } | Self::Image { title, .. } | Self::Links { title, .. } => title,
+		}
+	}
+
+	/// Titled boxes start closed so the sidebar stays short, except the rules.
+	pub fn starts_open(&self) -> bool {
+		matches!(self, Self::Rules { .. })
+	}
+}
+
+/// A sidebar link, or a submenu of links when `url` is empty.
+pub struct Link {
+	pub text: String,
+	pub url: String,
+	pub children: Vec<(String, String)>,
+}
+
 #[derive(Default)]
 /// Subreddit struct containing metadata about community
 pub struct Subreddit {
@@ -633,9 +687,14 @@ pub struct Subreddit {
 	pub info: String,
 	pub icon: String,
 	pub members: (String, String),
-	pub active: (String, String),
+	/// Reddit's weekly visitors and contributions; it reports no active users
+	/// anymore. Only gql has them.
+	pub weekly_visitors: Option<(String, String)>,
+	pub weekly_contributions: Option<(String, String)>,
 	pub wiki: bool,
 	pub nsfw: bool,
+	/// New Reddit's sidebar; `info` is the old one.
+	pub widgets: Vec<Widget>,
 }
 
 /// Parser for query params, used in sorting (eg. /r/rust/?sort=hot)
@@ -720,12 +779,14 @@ impl LegacyPreferences {
 			posts_per_page: defaults(Preferences::default_instance_setting),
 			max_comment_thread_depth: defaults(Preferences::default_instance_setting),
 			more_replies_new_page: defaults(Preferences::default_off),
+			light_theme: String::new(),
+			dark_theme: String::new(),
 		})
 	}
 }
 
 #[derive(Default, Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
-#[revisioned(revision = 3)]
+#[revisioned(revision = 4)]
 pub struct Preferences {
 	#[revision(start = 1)]
 	#[serde(skip_serializing, skip_deserializing)]
@@ -785,6 +846,11 @@ pub struct Preferences {
 	// Revision 2 codes are already out there, so new fields can't join it.
 	#[revision(start = 3, default_fn = "default_off")]
 	pub more_replies_new_page: String,
+	/// Themes the "system" theme switches between; empty = built-in light or dark.
+	#[revision(start = 4, default_fn = "default_instance_setting")]
+	pub light_theme: String,
+	#[revision(start = 4, default_fn = "default_instance_setting")]
+	pub dark_theme: String,
 }
 
 fn serialize_vec_with_plus<S>(vec: &[String], serializer: S) -> Result<S::Ok, S::Error>
@@ -848,6 +914,8 @@ impl Preferences {
 			posts_per_page: setting(req, "posts_per_page"),
 			max_comment_thread_depth: setting(req, "max_comment_thread_depth"),
 			more_replies_new_page: setting(req, "more_replies_new_page"),
+			light_theme: setting(req, "light_theme"),
+			dark_theme: setting(req, "dark_theme"),
 		}
 	}
 
@@ -955,9 +1023,16 @@ pub async fn parse_post(post: &Value) -> Post {
 
 	let poll = Poll::parse(&post["data"]["poll_data"]);
 
-	let body = if val(post, "removed_by_category") == "moderator" {
+	let gone = if val(post, "removed_by_category") == "moderator" {
+		Some("removed")
+	} else if val(post, "author") == "[deleted]" && val(post, "selftext") == "[deleted]" {
+		Some("deleted")
+	} else {
+		None
+	};
+	let body = if let Some(state) = gone {
 		format!(
-			"<div class=\"md\"><p>[removed] — <a href=\"https://{}{permalink}\">view removed post</a></p></div>",
+			"<div class=\"md\"><p>[{state}] — <a href=\"https://{}{permalink}\">view {state} post</a></p></div>",
 			get_setting("REDLIB_PUSHSHIFT_FRONTEND").unwrap_or_else(|| String::from(crate::config::DEFAULT_PUSHSHIFT_FRONTEND)),
 		)
 	} else {
@@ -983,6 +1058,7 @@ pub async fn parse_post(post: &Value) -> Post {
 				foreground_color: val(post, "author_flair_text_color"),
 			},
 			distinguished: val(post, "distinguished"),
+			advertiser: post["data"]["is_created_from_ads_ui"] == true,
 		},
 		permalink,
 		link_title: val(post, "link_title"),
@@ -1523,6 +1599,9 @@ pub fn format_num(num: i64) -> (String, String) {
 
 /// Parse a relative and absolute time from a UNIX timestamp
 pub fn time(created: f64) -> (String, String) {
+	if created == 0.0 {
+		return (String::new(), String::new());
+	}
 	let time = OffsetDateTime::from_unix_timestamp(created.round() as i64).unwrap_or(OffsetDateTime::UNIX_EPOCH);
 	let now = OffsetDateTime::now_utc();
 	let min = time.min(now);
@@ -1590,6 +1669,16 @@ pub async fn error(req: Request<Body>, msg: &str) -> Result<Response<Body>, Stri
 	// "Title: detail | /reddit/path"
 	let (text, path) = msg.split_once(" | ").unwrap_or((msg, ""));
 	let (title, detail) = text.split_once(": ").unwrap_or((text, ""));
+	let blocked = crate::backends::is_blocked_error(msg);
+	let subreddits = if blocked { combined_feed_subreddits(path) } else { Vec::new() };
+	let (title, detail) = if subreddits.is_empty() {
+		(title, detail)
+	} else {
+		(
+			"Reddit blocked this combined feed (403)",
+			"Feeds that combine several subreddits, like your front page or r/a+b, can only be loaded through Reddit's JSON API, and Reddit refuses that API to this instance. Single subreddits still work, so you can open them one by one.",
+		)
+	};
 	let body = ErrorTemplate {
 		msg: title.to_string(),
 		detail: detail.to_string(),
@@ -1598,7 +1687,8 @@ pub async fn error(req: Request<Body>, msg: &str) -> Result<Response<Body>, Stri
 		} else {
 			path.to_string()
 		},
-		blocked: crate::backends::is_blocked_error(msg),
+		blocked,
+		subreddits,
 		prefs: Preferences::new(&req),
 		url,
 	}
@@ -1610,6 +1700,18 @@ pub async fn error(req: Request<Body>, msg: &str) -> Result<Response<Body>, Stri
 		.header("content-type", "text/html")
 		.body(body.into())
 		.unwrap_or_default())
+}
+
+/// The subreddits of a combined feed (`/r/a+b/...`), empty for a single one.
+/// r/all is fetched as `/r/all+`, which leaves a single name.
+fn combined_feed_subreddits(path: &str) -> Vec<String> {
+	let Some(rest) = path.strip_prefix("/r/") else { return Vec::new() };
+	let names = rest.split(['/', '?', '.']).next().unwrap_or_default().replace("%2B", "+").replace("%2b", "+");
+	let subs: Vec<String> = names.split('+').filter(|s| !s.is_empty()).map(str::to_string).collect();
+	if subs.len() < 2 {
+		return Vec::new();
+	}
+	subs
 }
 
 /// Renders a generic info landing page.
@@ -1696,6 +1798,36 @@ pub fn disable_indexing() -> bool {
 /// Defaults to the upstream Github repository URL when not explicitly configured.
 pub fn get_source_url() -> String {
 	get_setting("REDLIB_SOURCE_URL").unwrap_or("https://github.com/Nachtalb/redlib".into())
+}
+
+/// Display name of a theme; its id stays the file name.
+pub fn theme_label(theme: &str) -> &str {
+	match theme {
+		"system" => "System",
+		"black" => "Black",
+		"catppuccinFrappe" => "Catppuccin Frappé",
+		"catppuccinLatte" => "Catppuccin Latte",
+		"catppuccinMacchiato" => "Catppuccin Macchiato",
+		"catppuccinMocha" => "Catppuccin Mocha",
+		"dark" => "Dark",
+		"doomone" => "Doom One",
+		"dracula" => "Dracula",
+		"gold" => "Gold",
+		"gruvboxdark" => "Gruvbox Dark",
+		"gruvboxlight" => "Gruvbox Light",
+		"icebergDark" => "Iceberg Dark",
+		"laserwave" => "LaserWave",
+		"libredditBlack" => "Libreddit Black",
+		"libredditDark" => "Libreddit Dark",
+		"libredditLight" => "Libreddit Light",
+		"light" => "Light",
+		"midnightPurple" => "Midnight Purple",
+		"nord" => "Nord",
+		"rosebox" => "Rosebox",
+		"tokyoNight" => "Tokyo Night",
+		"violet" => "Violet",
+		_ => theme,
+	}
 }
 
 pub fn short_git_hash() -> &'static str {
@@ -2033,6 +2165,24 @@ fn get_mime_type(url: &str) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+	#[test]
+	fn test_time_unknown_is_empty() {
+		// A missing timestamp parses as 0; show nothing instead of Jan 01 1970
+		assert_eq!(super::time(0.0), (String::new(), String::new()));
+	}
+
+	#[test]
+	fn test_combined_feed_subreddits() {
+		assert_eq!(
+			super::combined_feed_subreddits("/r/news%2Bworldnews%2Bu_spez/new.json?&raw_json=1"),
+			["news", "worldnews", "u_spez"]
+		);
+		assert_eq!(super::combined_feed_subreddits("/r/rust+linux/hot.json"), ["rust", "linux"]);
+		assert!(super::combined_feed_subreddits("/r/news/hot.json").is_empty());
+		assert!(super::combined_feed_subreddits("/r/all+/hot.json").is_empty());
+		assert!(super::combined_feed_subreddits("/comments/abc.json").is_empty());
+	}
+
 	use super::{deflate_compress, deflate_decompress, format_num, format_url, render_bullet_lists, rewrite_emotes, rewrite_urls, url_path_basename, Post, Preferences};
 	use super::{page_feed_url, prefix_relative_urls, Media};
 	use serde_json::{json, Value};
@@ -2167,10 +2317,12 @@ mod tests {
 			posts_per_page: "25".to_owned(),
 			max_comment_thread_depth: "-1".to_owned(),
 			more_replies_new_page: "on".to_owned(),
+			light_theme: String::new(),
+			dark_theme: String::new(),
 		};
 		let urlencoded = serde_urlencoded::to_string(prefs).expect("Failed to serialize Prefs");
 
-		assert_eq!(urlencoded, "theme=laserwave&front_page=default&layout=compact&wide=on&blur_spoiler=on&show_nsfw=off&blur_nsfw=on&hide_hls_notification=off&video_quality=best&hide_sidebar_and_summary=off&use_hls=on&autoplay_videos=on&fixed_navbar=on&disable_visit_reddit_confirmation=on&comment_sort=confidence&post_sort=top&subscriptions=memes%2Bmildlyinteresting&filters=&hide_awards=off&hide_score=off&remove_default_feeds=off&geo_filter=GLOBAL&clean_urls=off&posts_per_page=25&max_comment_thread_depth=-1&more_replies_new_page=on");
+		assert_eq!(urlencoded, "theme=laserwave&front_page=default&layout=compact&wide=on&blur_spoiler=on&show_nsfw=off&blur_nsfw=on&hide_hls_notification=off&video_quality=best&hide_sidebar_and_summary=off&use_hls=on&autoplay_videos=on&fixed_navbar=on&disable_visit_reddit_confirmation=on&comment_sort=confidence&post_sort=top&subscriptions=memes%2Bmildlyinteresting&filters=&hide_awards=off&hide_score=off&remove_default_feeds=off&geo_filter=GLOBAL&clean_urls=off&posts_per_page=25&max_comment_thread_depth=-1&more_replies_new_page=on&light_theme=&dark_theme=");
 	}
 
 	#[test]
@@ -2225,6 +2377,19 @@ mod tests {
 		let input = r#"<p><a href="https://preview.redd.it/6awags382xo31.png?width=2560&amp;format=png&amp;auto=webp&amp;s=9c563aed4f07a91bdd249b5a3cea43a79710dcfc">caption 1</a></p>"#;
 		let output = r#"<figure><a href="/preview/pre/6awags382xo31.png?width=2560&amp;format=png&amp;auto=webp&amp;s=9c563aed4f07a91bdd249b5a3cea43a79710dcfc"><img loading="lazy" src="/preview/pre/6awags382xo31.png?width=2560&amp;format=png&amp;auto=webp&amp;s=9c563aed4f07a91bdd249b5a3cea43a79710dcfc"></a><figcaption>caption 1</figcaption></figure>"#;
 		assert_eq!(rewrite_urls(input), output);
+	}
+
+	#[tokio::test]
+	async fn test_deleted_post_links_pushshift() {
+		let post = serde_json::json!({ "kind": "t3", "data": {
+			"id": "abc", "title": "t", "author": "[deleted]", "subreddit": "rust", "permalink": "/r/rust/comments/abc/t/",
+			"is_self": true, "selftext": "[deleted]", "selftext_html": "<div class=\"md\"><p>[deleted]</p></div>",
+		}});
+		let body = super::parse_post(&post).await.body;
+		assert!(
+			body.contains("[deleted] — <a href=\"https://undelete.pullpush.io/r/rust/comments/abc/t/\">view deleted post</a>"),
+			"{body}"
+		);
 	}
 
 	#[tokio::test]
@@ -2324,6 +2489,14 @@ How`s your monitor by the way? Any IPS bleed whatsoever? I either got lucky or t
 	}
 
 	#[test]
+	fn test_every_theme_has_a_label() {
+		for file in super::ThemeAssets::iter() {
+			let theme = file.trim_end_matches(".css");
+			assert_ne!(super::theme_label(theme), theme, "add {theme} to theme_label");
+		}
+	}
+
+	#[test]
 	fn test_known_good_configs_full_round_trip() {
 		for config in KNOWN_GOOD_CONFIGS {
 			let bytes = base2048::decode(config).unwrap();
@@ -2345,7 +2518,14 @@ How`s your monitor by the way? Any IPS bleed whatsoever? I either got lucky or t
 	/// A code as the old plain-bincode exporter wrote it: upstream fields, optionally + geo_filter.
 	fn legacy_code(prefs: &Preferences, with_geo: bool) -> Vec<u8> {
 		let mut bytes = bincode::serialize(prefs).unwrap();
-		let newer = (&prefs.clean_urls, &prefs.posts_per_page, &prefs.max_comment_thread_depth, &prefs.more_replies_new_page);
+		let newer = (
+			&prefs.clean_urls,
+			&prefs.posts_per_page,
+			&prefs.max_comment_thread_depth,
+			&prefs.more_replies_new_page,
+			&prefs.light_theme,
+			&prefs.dark_theme,
+		);
 		let mut cut = bincode::serialized_size(&newer).unwrap() as usize;
 		if !with_geo {
 			cut += bincode::serialized_size(&prefs.geo_filter).unwrap() as usize;
@@ -2365,6 +2545,8 @@ How`s your monitor by the way? Any IPS bleed whatsoever? I either got lucky or t
 			posts_per_page: "50".to_owned(),
 			max_comment_thread_depth: "3".to_owned(),
 			more_replies_new_page: "on".to_owned(),
+			light_theme: "gruvboxlight".to_owned(),
+			dark_theme: "nord".to_owned(),
 			..Preferences::default()
 		}
 	}
@@ -2400,6 +2582,24 @@ How`s your monitor by the way? Any IPS bleed whatsoever? I either got lucky or t
 			decoded,
 			Preferences {
 				more_replies_new_page: "off".to_owned(),
+				light_theme: String::new(),
+				dark_theme: String::new(),
+				..sample_prefs()
+			}
+		);
+	}
+
+	#[test]
+	fn test_revision_3_code_gets_built_in_system_themes() {
+		// sample_prefs() as exported before revision 4
+		let code = "ϿΡഗऋÃÀσÃຖƅŔ૨åะόϖŁƔԹ໔۲ฦƚ༩ʅရԂ৬ġԳपႴѦϵǆȇՌസ४ඎწမÐ೪ణตଣ།";
+		let bytes = deflate_decompress(base2048::decode(code).unwrap()).unwrap();
+		let decoded = Preferences::from_bincode(&bytes).unwrap();
+		assert_eq!(
+			decoded,
+			Preferences {
+				light_theme: String::new(),
+				dark_theme: String::new(),
 				..sample_prefs()
 			}
 		);
