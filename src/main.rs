@@ -17,6 +17,11 @@ use redlib::{config, duplicates, headers, instance_info, post, search, settings,
 
 use redlib::client::OAUTH_CLIENT;
 
+// musl's malloc serialises the tokio worker threads; the release binaries are static musl.
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 // Create Services
 
 // Required for the manifest to be valid
@@ -154,7 +159,7 @@ async fn main() {
 	let setting_on = |key: &str| config::get_setting(key).as_deref() == Some("on");
 
 	let matches = Command::new("Redlib")
-		.version(env!("CARGO_PKG_VERSION"))
+		.version(env!("REDLIB_VERSION"))
 		.about("Private front-end for Reddit written in Rust ")
 		.arg(Arg::new("ipv4-only").short('4').long("ipv4-only").help("Listen on IPv4 only").num_args(0))
 		.arg(Arg::new("ipv6-only").short('6').long("ipv6-only").help("Listen on IPv6 only").num_args(0))
@@ -334,6 +339,7 @@ async fn main() {
 	app
 		.at("/searchTabs.js")
 		.get(|_| resource(include_str!("../static/searchTabs.js"), "text/javascript", false).boxed());
+	app.at("/share.js").get(|_| resource(include_str!("../static/share.js"), "text/javascript", false).boxed());
 
 	app.at("/commits.atom").get(|_| async move { proxy_commit_info().await }.boxed());
 	app.at("/instances.json").get(|_| async move { proxy_instances().await }.boxed());
@@ -347,15 +353,21 @@ async fn main() {
 		.at("/packaged-external/*path")
 		.get(|r| proxy(r, "https://external-packaged-media.redd.it/{path}").boxed());
 	app.at("/img/*path").get(|r| proxy(r, "https://i.redd.it/{path}").boxed());
-	app.at("/thumb/:point/:id").get(|r| proxy(r, "https://{point}.thumbs.redditmedia.com/{id}").boxed());
+	// One route per upstream host: a host built from the path could be any name under the domain
+	app.at("/thumb/a/:id").get(|r| proxy(r, "https://a.thumbs.redditmedia.com/{id}").boxed());
+	app.at("/thumb/b/:id").get(|r| proxy(r, "https://b.thumbs.redditmedia.com/{id}").boxed());
 	app.at("/emoji/:id/:name").get(|r| proxy(r, "https://emoji.redditmedia.com/{id}/{name}").boxed());
 	app
 		.at("/emote/:subreddit_id/:filename")
 		.get(|r| proxy(r, "https://reddit-econ-prod-assets-permanent.s3.amazonaws.com/asset-manager/{subreddit_id}/{filename}").boxed());
 	app
-		.at("/preview/:loc/award_images/:fullname/:id")
-		.get(|r| proxy(r, "https://{loc}view.redd.it/award_images/{fullname}/{id}").boxed());
-	app.at("/preview/:loc/:id").get(|r| proxy(r, "https://{loc}view.redd.it/{id}").boxed());
+		.at("/preview/pre/award_images/:fullname/:id")
+		.get(|r| proxy(r, "https://preview.redd.it/award_images/{fullname}/{id}").boxed());
+	app
+		.at("/preview/external-pre/award_images/:fullname/:id")
+		.get(|r| proxy(r, "https://external-preview.redd.it/award_images/{fullname}/{id}").boxed());
+	app.at("/preview/pre/:id").get(|r| proxy(r, "https://preview.redd.it/{id}").boxed());
+	app.at("/preview/external-pre/:id").get(|r| proxy(r, "https://external-preview.redd.it/{id}").boxed());
 	app.at("/style/*path").get(|r| proxy(r, "https://styles.redditmedia.com/{path}").boxed());
 	app.at("/static/*path").get(|r| proxy(r, "https://www.redditstatic.com/{path}").boxed());
 	if redlib::utils::enable_giphy() {
@@ -529,7 +541,7 @@ async fn main() {
 	// Default service in case no routes match
 	app.at("/*").get(|req| error(req, "Nothing here").boxed());
 
-	println!("Running Redlib v{} on {listener}!", env!("CARGO_PKG_VERSION"));
+	println!("Running Redlib {} on {listener}!", env!("REDLIB_VERSION"));
 
 	let server = app.listen(&listener);
 

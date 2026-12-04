@@ -13,14 +13,43 @@ on:
       - "Dockerfile.distroless"
       - ".dockerignore"
       - ".github/workflows/main-docker.yml"
+  # A maintainer adds the `build-image` label to a pull request to get a
+  # `pr-<number>` image of the commit it had at that moment.
+  pull_request_target:
+    types: [labeled]
   workflow_dispatch:
+  # The release workflow builds its release commit with this workflow.
+  workflow_call:
+    inputs:
+      version:
+        type: string
+        required: true
+      sha:
+        type: string
+        required: true
 
 concurrency:
-  group: container-${{ github.ref }}
+  # Releases, pull request images and the release commit's own push (which builds nothing) don't cancel main's builds.
+  group: >-
+    container-${{ inputs.version
+    || github.event.label && format('pr-{0}-{1}', github.event.pull_request.number, github.event.label.name)
+    || startsWith(github.event.head_commit.message, 'chore: release ') && endsWith(github.actor, '[bot]') && github.sha
+    || github.ref }}
   cancel-in-progress: true
+
+env:
+  # pull_request_target runs main's workflow; the pull request's commit is what gets built.
+  SHA: ${{ inputs.sha || github.event.pull_request.head.sha || github.sha }}
 
 jobs:
   build:
+    name: build (${{ matrix.platform }}${{ matrix.variant && format(', {0}', matrix.variant) || '' }})
+    # The release workflow builds the release commit, so its push to main doesn't. Only the
+    # release App's push is skipped: a merge whose title happens to start the same way still builds.
+    if: >-
+      github.event_name == 'pull_request_target' && github.event.label.name == 'build-image'
+      || github.event_name != 'pull_request_target'
+      && !(startsWith(github.event.head_commit.message, 'chore: release ') && endsWith(github.actor, '[bot]'))
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -34,18 +63,35 @@ jobs:
           - linux/arm64
           - linux/arm/v7
           - linux/arm/v6
+          - linux/riscv64
+          - linux/mips64le
+        variant: [""]
+        # Extra `-mimalloc` builds (cargo feature): faster under load, hold more memory.
+        include:
+          - { platform: linux/amd64, variant: mimalloc }
+          - { platform: linux/arm64, variant: mimalloc }
     steps:
       - name: Prepare
+        env:
+          RELEASE: ${{ inputs.version }}
         run: |
           echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+          # What the binary in the image reports as its version.
+          echo "IMAGE_VERSION=${RELEASE:-dev-${SHA::7}}" >> "$GITHUB_ENV"
           platform=${{ matrix.platform }}
           pair=${platform//\//-}
           echo "PLATFORM_PAIR=$pair" >> "$GITHUB_ENV"
           arch=${platform#linux/}
           echo "CACHE_ARCH=${arch//\//}" >> "$GITHUB_ENV"
+          variant=${{ matrix.variant }}
+          echo "SUFFIX=${variant:+-$variant}" >> "$GITHUB_ENV"
+          echo "VARIANT_PREFIX=${variant:+$variant-}" >> "$GITHUB_ENV"
 
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          ref: ${{ env.SHA }}
+          persist-credentials: false
 
       - name: Docker meta
         id: meta
@@ -55,6 +101,8 @@ jobs:
           labels: |
             org.opencontainers.image.description=Private front-end for Reddit
             org.opencontainers.image.licenses=AGPL-3.0-only
+            org.opencontainers.image.revision=${{ env.SHA }}
+            org.opencontainers.image.version=${{ env.IMAGE_VERSION }}
 
       - name: Set up Docker Buildx
         id: buildx
@@ -62,24 +110,32 @@ jobs:
 
       - name: Cargo cache
         id: cargo-cache
+        if: github.event_name != 'pull_request_target'
         uses: actions/cache@v6
-        with:
+        with: &cargo-cache
           path: cargo-cache
-          key: cargo-${{ env.PLATFORM_PAIR }}-${{ hashFiles('Cargo.lock') }}
+          key: cargo-${{ env.VARIANT_PREFIX }}${{ env.PLATFORM_PAIR }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
+            cargo-${{ env.VARIANT_PREFIX }}${{ env.PLATFORM_PAIR }}-
             cargo-${{ env.PLATFORM_PAIR }}-
+
+      # Pull request code must not end up in the caches main builds from.
+      - name: Cargo cache (read-only)
+        if: github.event_name == 'pull_request_target'
+        uses: actions/cache/restore@v6
+        with: *cargo-cache
 
       - name: Inject cargo cache into the build
         uses: reproducible-containers/buildkit-cache-dance@v3
         with:
           builder: ${{ steps.buildx.outputs.name }}
           # Copying the cache out takes minutes; only needed when deps changed
-          skip-extraction: ${{ steps.cargo-cache.outputs.cache-hit }}
+          skip-extraction: ${{ steps.cargo-cache.outputs.cache-hit || github.event_name == 'pull_request_target' }}
           cache-map: |
             {
               "cargo-cache/registry": { "target": "/root/.cargo/registry", "id": "cargo-registry" },
               "cargo-cache/git": { "target": "/root/.cargo/git", "id": "cargo-git" },
-              "cargo-cache/target": { "target": "/redlib/target", "id": "redlib-target-${{ env.CACHE_ARCH }}" }
+              "cargo-cache/target": { "target": "/redlib/target", "id": "redlib-target-${{ env.CACHE_ARCH }}${{ env.SUFFIX }}" }
             }
 
       - name: Login to GHCR
@@ -97,11 +153,13 @@ jobs:
           file: Dockerfile.distroless
           platforms: ${{ matrix.platform }}
           build-args: |
-            GIT_HASH=${{ github.sha }}
+            GIT_HASH=${{ env.SHA }}
+            REDLIB_RELEASE=${{ inputs.version && '1' || '' }}
+            FEATURES=${{ matrix.variant }}
           labels: ${{ steps.meta.outputs.labels }}
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
-          cache-from: type=registry,ref=${{ env.IMAGE }}-buildcache:${{ env.PLATFORM_PAIR }}
-          cache-to: type=registry,ref=${{ env.IMAGE }}-buildcache:${{ env.PLATFORM_PAIR }},mode=max,ignore-error=true
+          cache-from: type=registry,ref=${{ env.IMAGE }}-buildcache:${{ env.PLATFORM_PAIR }}${{ env.SUFFIX }}
+          cache-to: ${{ github.event_name != 'pull_request_target' && format('type=registry,ref={0}-buildcache:{1}{2},mode=max,ignore-error=true', env.IMAGE, env.PLATFORM_PAIR, env.SUFFIX) || '' }}
 
       - name: Export digest
         run: |
@@ -112,7 +170,7 @@ jobs:
       - name: Upload digest
         uses: actions/upload-artifact@v7
         with:
-          name: digests-${{ env.PLATFORM_PAIR }}
+          name: digests-${{ env.VARIANT_PREFIX }}${{ env.PLATFORM_PAIR }}
           path: ${{ runner.temp }}/digests/*
           if-no-files-found: error
           retention-days: 1
@@ -124,13 +182,32 @@ jobs:
       packages: write
     steps:
       - name: Prepare
-        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+        env:
+          PR: ${{ github.event.pull_request.number }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+          if [ -n "$PR" ]; then
+            tags="pr-$PR"
+          else
+            tags="sha-${SHA::7}"
+            if [ -n "$VERSION" ]; then tags="$tags $VERSION latest"
+            elif [ "$GITHUB_REF" = refs/heads/main ]; then tags="$tags dev"; fi
+          fi
+          echo "TAGS=$tags" >> "$GITHUB_ENV"
 
       - name: Download digests
         uses: actions/download-artifact@v8
         with:
           path: ${{ runner.temp }}/digests
-          pattern: digests-*
+          pattern: digests-linux-*
+          merge-multiple: true
+
+      - name: Download mimalloc digests
+        uses: actions/download-artifact@v8
+        with:
+          path: ${{ runner.temp }}/digests-mimalloc
+          pattern: digests-mimalloc-*
           merge-multiple: true
 
       - name: Login to GHCR
@@ -143,59 +220,135 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
 
-      - name: Docker meta
-        id: meta
-        uses: docker/metadata-action@v6
-        with:
-          images: ${{ env.IMAGE }}
-          tags: |
-            type=sha
-            type=raw,value=latest,enable={{is_default_branch}}
-
-      - name: Create manifest list and push
-        working-directory: ${{ runner.temp }}/digests
+      - name: Create manifest lists and push
+        working-directory: ${{ runner.temp }}
         run: |
-          docker buildx imagetools create $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
-            $(printf '${{ env.IMAGE }}@sha256:%s ' *)
+          create() {
+            args=()
+            for tag in $TAGS; do args+=(-t "$IMAGE:$tag$1"); done
+            for digest in "$2"/*; do args+=("$IMAGE@sha256:${digest##*/}"); done
+            docker buildx imagetools create "${args[@]}"
+          }
+          create "" digests
+          create -mimalloc digests-mimalloc
 
-      - name: Inspect image
-        run: docker buildx imagetools inspect ${{ env.IMAGE }}:${{ steps.meta.outputs.version }}
+      - name: Inspect images
+        run: |
+          docker buildx imagetools inspect "$IMAGE:${TAGS%% *}"
+          docker buildx imagetools inspect "$IMAGE:${TAGS%% *}-mimalloc"
 
-  # Publishes the static binaries from the pushed image as the `latest` release.
+  # Targets Docker can't build. Their Cargo caches live in the Actions cache.
+  # Only releases and hand-started runs need them (macOS minutes are expensive).
+  native:
+    if: github.event_name == 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: aarch64-apple-darwin, os: macos-latest }
+          - { target: x86_64-apple-darwin, os: macos-26-intel }
+          - { target: x86_64-pc-windows-msvc, os: windows-latest }
+          - { target: i686-pc-windows-msvc, os: windows-latest }
+          - { target: aarch64-linux-android, os: ubuntu-latest, ndk: aarch64-linux-android24 }
+          - { target: armv7-linux-androideabi, os: ubuntu-latest, ndk: armv7a-linux-androideabi24 }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: ${{ matrix.target }}
+      GIT_HASH: ${{ inputs.sha || github.sha }}
+      REDLIB_RELEASE: ${{ inputs.version && '1' || '' }}
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ env.SHA }}
+          persist-credentials: false
+
+      - name: Toolchain
+        run: rustup toolchain install 1.99 --profile minimal --no-self-update --target "$TARGET" && rustup default 1.99
+
+      - name: Android NDK
+        if: matrix.ndk
+        run: |
+          bin=$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin
+          t=${TARGET//-/_}
+          { echo "ANDROID_NDK_HOME=$ANDROID_NDK_LATEST_HOME"
+            echo "CARGO_TARGET_${t^^}_LINKER=$bin/${{ matrix.ndk }}-clang"
+            echo "CC_$t=$bin/${{ matrix.ndk }}-clang"
+            echo "CXX_$t=$bin/${{ matrix.ndk }}-clang++"
+            echo "AR_$t=$bin/llvm-ar"
+            # The runner's NDK headers reject bindgen's unversioned target triple.
+            echo "BINDGEN_EXTRA_CLANG_ARGS_$t=--target=${{ matrix.ndk }}"
+            # Link the C++ runtime statically; stock Android has no libc++_shared.so.
+            echo "BORING_BSSL_RUST_CPPLIB_$t=c++_static"
+            echo "CARGO_TARGET_${t^^}_RUSTFLAGS=-C link-arg=-lc++abi"; } >> "$GITHUB_ENV"
+
+      - name: Cargo cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build
+        run: |
+          cargo build --release --locked --bin redlib --target "$TARGET"
+          ext=
+          if [[ $TARGET == *windows* ]]; then ext=.exe; fi
+          mkdir dist
+          cp "target/$TARGET/release/redlib$ext" "dist/redlib-$TARGET$ext"
+
+      - name: Upload binary
+        uses: actions/upload-artifact@v7
+        with:
+          name: redlib-${{ matrix.target }}
+          path: dist/*
+          retention-days: 1
+
+  # Attaches the static binaries from the release images, plus the native ones,
+  # to the GitHub release.
   release:
     runs-on: ubuntu-latest
-    needs: merge
-    if: github.ref == 'refs/heads/main'
+    needs: [merge, native]
+    # A failed native target doesn't hold back the rest.
+    if: ${{ !cancelled() && needs.merge.result == 'success' && inputs.version }}
     permissions:
       contents: write
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GH_REPO: ${{ github.repository }}
+      VERSION: ${{ inputs.version }}
     steps:
       - name: Copy the binaries out of the image
         run: |
-          image=ghcr.io/${GITHUB_REPOSITORY,,}:sha-${GITHUB_SHA::7}
+          image=ghcr.io/${GITHUB_REPOSITORY,,}:$VERSION
           mkdir dist
           for pair in amd64=x86_64-unknown-linux-musl 386=i686-unknown-linux-musl arm64=aarch64-unknown-linux-musl \
-            arm/v7=armv7-unknown-linux-musleabihf arm/v6=arm-unknown-linux-musleabihf; do
+            arm/v7=armv7-unknown-linux-musleabihf arm/v6=arm-unknown-linux-musleabihf \
+            riscv64=riscv64gc-unknown-linux-musl mips64le=mips64el-unknown-linux-muslabi64; do
             id=$(docker create --platform "linux/${pair%%=*}" "$image")
             docker cp "$id:/usr/local/bin/redlib" "dist/redlib-${pair#*=}"
             docker rm "$id"
           done
-          cd dist && sha256sum redlib-* > SHA256SUMS
+          for pair in amd64=x86_64-unknown-linux-musl arm64=aarch64-unknown-linux-musl; do
+            id=$(docker create --platform "linux/${pair%%=*}" "$image-mimalloc")
+            docker cp "$id:/usr/local/bin/redlib" "dist/redlib-${pair#*=}-mimalloc"
+            docker rm "$id"
+          done
 
-      - name: Update the latest release
+      - name: Download the native binaries
+        uses: actions/download-artifact@v8
+        with:
+          path: dist
+          pattern: redlib-*
+          merge-multiple: true
+
+      - name: Checksums
+        run: cd dist && sha256sum redlib-* > SHA256SUMS
+
+      - name: Create the release
         run: |
-          short=${GITHUB_SHA::7}
-          subject=$(gh api "repos/$GH_REPO/commits/$GITHUB_SHA" --jq '.commit.message | split("\n")[0]')
-          title="Latest build ($short)"
-          notes="Built from [\`$short\`]($GITHUB_SERVER_URL/$GH_REPO/commit/$GITHUB_SHA) ($subject) on $(date -u '+%Y-%m-%d %H:%M') UTC.
-
-          Static Linux binaries, the same ones as in the \`ghcr.io/${GITHUB_REPOSITORY,,}:sha-$short\` image. This release is replaced on every push to \`main\`."
-          if gh release view latest > /dev/null 2>&1; then
-            gh api -X PATCH "repos/$GH_REPO/git/refs/tags/latest" -f sha="$GITHUB_SHA" -F force=true
-            gh release upload latest dist/* --clobber
-            gh release edit latest --title "$title" --notes "$notes" --latest
-          else
-            gh release create latest dist/* --target "$GITHUB_SHA" --title "$title" --notes "$notes" --latest
-          fi
+          notes="Images: \`ghcr.io/${GITHUB_REPOSITORY,,}:$VERSION\`, and \`$VERSION-mimalloc\` for amd64 and arm64 (faster under load, holds more memory). The static Linux binaries are the ones in these images; the macOS, Windows and Android builds are not tested."
+          gh release create "$VERSION" dist/* --verify-tag --title "$VERSION" --notes "$notes" --generate-notes --latest

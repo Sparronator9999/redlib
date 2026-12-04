@@ -781,12 +781,13 @@ impl LegacyPreferences {
 			more_replies_new_page: defaults(Preferences::default_off),
 			light_theme: String::new(),
 			dark_theme: String::new(),
+			share_link: String::new(),
 		})
 	}
 }
 
 #[derive(Default, Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
-#[revisioned(revision = 4)]
+#[revisioned(revision = 5)]
 pub struct Preferences {
 	#[revision(start = 1)]
 	#[serde(skip_serializing, skip_deserializing)]
@@ -851,6 +852,9 @@ pub struct Preferences {
 	pub light_theme: String,
 	#[revision(start = 4, default_fn = "default_instance_setting")]
 	pub dark_theme: String,
+	/// Base address shared links point at; empty = instance default.
+	#[revision(start = 5, default_fn = "default_instance_setting")]
+	pub share_link: String,
 }
 
 fn serialize_vec_with_plus<S>(vec: &[String], serializer: S) -> Result<S::Ok, S::Error>
@@ -916,7 +920,21 @@ impl Preferences {
 			more_replies_new_page: setting(req, "more_replies_new_page"),
 			light_theme: setting(req, "light_theme"),
 			dark_theme: setting(req, "dark_theme"),
+			// The user's own value only, so saving the settings form never stores the instance default.
+			share_link: req.cookie("share_link").map(|c| c.value().to_owned()).unwrap_or_default(),
 		}
+	}
+
+	pub fn share_base(&self) -> String {
+		share_base(
+			&self.share_link,
+			get_setting("REDLIB_DEFAULT_SHARE_LINK").as_deref(),
+			get_setting("REDLIB_FULL_URL").as_deref(),
+		)
+	}
+
+	pub fn share_url(&self, path: &str) -> String {
+		format!("{}{path}", self.share_base())
 	}
 
 	pub fn to_urlencoded(&self) -> Result<String, String> {
@@ -959,16 +977,49 @@ impl Preferences {
 	}
 }
 
+/// Turn `r.naa.gg` or `https://r.naa.gg/` into `https://r.naa.gg`; `None` unless http(s).
+pub fn normalize_share_base(input: &str) -> Option<String> {
+	let input = input.trim();
+	if input.is_empty() {
+		return None;
+	}
+	let with_scheme = if input.contains("://") { input.to_owned() } else { format!("https://{input}") };
+	let mut url = Url::parse(&with_scheme).ok()?;
+	if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none_or(str::is_empty) {
+		return None;
+	}
+	url.set_query(None);
+	url.set_fragment(None);
+	Some(url.as_str().trim_end_matches('/').to_owned())
+}
+
+/// First valid of: the user's setting, `REDLIB_DEFAULT_SHARE_LINK`, `REDLIB_FULL_URL`, reddit.
+pub fn share_base(user: &str, default_share_link: Option<&str>, full_url: Option<&str>) -> String {
+	[Some(user), default_share_link, full_url]
+		.into_iter()
+		.flatten()
+		.find_map(normalize_share_base)
+		.unwrap_or_else(|| "https://www.reddit.com".to_owned())
+}
+
 pub fn deflate_compress(i: Vec<u8>) -> Result<Vec<u8>, String> {
 	let mut e = Encoder::new(Vec::new());
 	e.write_all(&i).map_err(|e| e.to_string())?;
 	e.finish().into_result().map_err(|e| e.to_string())
 }
 
+/// What a settings code may inflate to. Settings are a few kilobytes; a megabyte of zeros deflates to about one.
+const MAX_INFLATED_BYTES: u64 = 1024 * 1024;
+
 pub fn deflate_decompress(i: Vec<u8>) -> Result<Vec<u8>, String> {
-	let mut decoder = Decoder::new(&i[..]);
 	let mut out = Vec::new();
-	decoder.read_to_end(&mut out).map_err(|e| format!("Failed to read from gzip decoder: {e}"))?;
+	Decoder::new(&i[..])
+		.take(MAX_INFLATED_BYTES + 1)
+		.read_to_end(&mut out)
+		.map_err(|e| format!("Failed to read from gzip decoder: {e}"))?;
+	if out.len() as u64 > MAX_INFLATED_BYTES {
+		return Err("Decompressed data is too large".to_string());
+	}
 	Ok(out)
 }
 
@@ -1224,9 +1275,8 @@ static REGEX_URL_WWW: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"https?://w
 static REGEX_URL_OLD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"https?://old\.reddit\.com/(.*)").unwrap());
 static REGEX_URL_NP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"https?://np\.reddit\.com/(.*)").unwrap());
 static REGEX_URL_PLAIN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"https?://reddit\.com/(.*)").unwrap());
-static REGEX_URL_VIDEOS: LazyLock<Regex> =
-	LazyLock::new(|| Regex::new(r"https?://v\.redd\.it/(.*)/(DASH|CMAF)_([0-9]{2,4}(\.mp4|$|\?source=fallback))").unwrap());
-static REGEX_URL_VIDEOS_HLS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"https?://v\.redd\.it/(.+)/(HLSPlaylist\.m3u8.*)$").unwrap());
+static REGEX_URL_VIDEOS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"https?://(?:cf\.)?v\.redd\.it/(.*)/(DASH|CMAF)_([0-9]{2,4}(\.mp4|$|\?source=fallback))").unwrap());
+static REGEX_URL_VIDEOS_HLS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"https?://(?:cf\.)?v\.redd\.it/(.+)/(HLSPlaylist\.m3u8)").unwrap());
 static REGEX_URL_PACKAGED_MEDIA: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"https?://packaged-media\.redd\.it/(.*)").unwrap());
 static REGEX_URL_EXTERNAL_PACKAGED_MEDIA: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"https?://external-packaged-media\.redd\.it/(.*)").unwrap());
 static REGEX_URL_IMAGES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"https?://i\.redd\.it/(.*)").unwrap());
@@ -1282,7 +1332,8 @@ pub fn format_url(url: &str) -> String {
 				"old.reddit.com" => capture(&REGEX_URL_OLD, "/", 1),
 				"np.reddit.com" => capture(&REGEX_URL_NP, "/", 1),
 				"reddit.com" => capture(&REGEX_URL_PLAIN, "/", 1),
-				"v.redd.it" => chain!(capture(&REGEX_URL_VIDEOS, "/vid/", 3), capture(&REGEX_URL_VIDEOS_HLS, "/hls/", 2)),
+				// The cookied backend may hand back cf.v.redd.it (Cloudflare-fronted) video URLs; they serve the same media
+				"v.redd.it" | "cf.v.redd.it" => chain!(capture(&REGEX_URL_VIDEOS, "/vid/", 3), capture(&REGEX_URL_VIDEOS_HLS, "/hls/", 2)),
 				"packaged-media.redd.it" => capture(&REGEX_URL_PACKAGED_MEDIA, "/packaged/", 1),
 				"external-packaged-media.redd.it" => capture(&REGEX_URL_EXTERNAL_PACKAGED_MEDIA, "/packaged-external/", 1),
 				"i.redd.it" => capture(&REGEX_URL_IMAGES, "/img/", 1),
@@ -1333,10 +1384,12 @@ pub fn render_bullet_lists(input_text: &str) -> String {
 
 // These are links we want to replace in-body
 static REDDIT_REGEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"href="(https|http|)://(www\.|old\.|np\.|amp\.|new\.|)(reddit\.com|redd\.it)/"#).unwrap());
-static REDDIT_PREVIEW_REGEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"https?://(external-preview|preview|i)\.redd\.it(.*)").unwrap());
+// Only a character that ends the authority may follow the host, so `i.redd.it.example.org` and `i.redd.it%40x@example.org` don't match.
+static REDDIT_PREVIEW_REGEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"https?://(external-preview|preview|i)\.redd\.it([/?#"]|$)"#).unwrap());
 static REDDIT_EMOJI_REGEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"https?://(?:www\.)?redditstatic\.com/[^\s"'<>]*"#).unwrap());
-static REDLIB_PREVIEW_LINK_REGEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"/(img|preview/)(pre|external-pre)?/(.*?)>"#).unwrap());
-static REDLIB_PREVIEW_TEXT_REGEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r">(.*?)</a>").unwrap());
+// A preview link up to its first `</a>`, and the `</p>` if that closes the paragraph
+static REDDIT_PREVIEW_PARAGRAPH_REGEX: LazyLock<Regex> =
+	LazyLock::new(|| Regex::new(r#"<p><a href="https?://(external-preview|preview|i)\.redd\.it(/[^>\n]*>)(.*?)</a>(</p>)?"#).unwrap());
 
 /// Rewrite Reddit links to Redlib in body of text
 /// The HTML of a post or comment body. Reddit's `*_html` comes from its old
@@ -1348,6 +1401,25 @@ pub fn body_html(item: &Value, markdown_key: &str, html_key: &str) -> String {
 		markdown_html(&markdown)
 	} else {
 		val(item, html_key)
+	}
+}
+
+/// The schemes a link in a post or comment may have, as in Reddit's own markdown renderer.
+const LINK_SCHEMES: [&str; 12] = ["http", "https", "ftp", "mailto", "git", "steam", "irc", "ircs", "news", "mumble", "ssh", "ts3server"];
+
+/// Whether `url` may be a link target or image source in rendered markdown
+/// and richtext: a relative URL or one of `LINK_SCHEMES`, so no `javascript:`
+/// or `data:`. Browsers drop tabs and line breaks from a URL before they read
+/// its scheme, so those are refused rather than looked through.
+pub fn is_safe_link(url: &str) -> bool {
+	let url = url.trim();
+	if url.contains(char::is_control) {
+		return false;
+	}
+	// The scheme ends at the first `:`, unless the path, query or fragment starts before it
+	match url.split_once(':') {
+		Some((scheme, _)) if !scheme.contains(['/', '?', '#']) => LINK_SCHEMES.iter().any(|allowed| scheme.eq_ignore_ascii_case(allowed)),
+		_ => true,
 	}
 }
 
@@ -1373,6 +1445,19 @@ pub fn markdown_html(markdown: &str) -> String {
 		Event::End(TagEnd::CodeBlock) => code.take().map(|(lang, text)| Event::Html(highlight(&lang, &text).into())),
 		// Reddit shows HTML in markdown as text
 		Event::Html(html) | Event::InlineHtml(html) => Some(Event::Text(html)),
+		// The parser takes any scheme; Reddit's HTML, which this stands in for, doesn't
+		Event::Start(Tag::Link { link_type, dest_url, title, id }) if !is_safe_link(&dest_url) => Some(Event::Start(Tag::Link {
+			link_type,
+			dest_url: "".into(),
+			title,
+			id,
+		})),
+		Event::Start(Tag::Image { link_type, dest_url, title, id }) if !is_safe_link(&dest_url) => Some(Event::Start(Tag::Image {
+			link_type,
+			dest_url: "".into(),
+			title,
+			id,
+		})),
 		event => Some(event),
 	});
 	let mut html = String::from("<div class=\"md\">");
@@ -1423,28 +1508,21 @@ pub fn rewrite_urls(input_text: &str) -> String {
 	text1 = text1.replace("<p>&#8203;</p>", "").replace("<p>&#x200B;</p>", "");
 
 	// Rewrite external media previews to Redlib
-	loop {
-		if REDDIT_PREVIEW_REGEX.find(&text1).is_none() {
-			return text1;
-		} else {
-			let formatted_url = format_url(REDDIT_PREVIEW_REGEX.find(&text1).map(|x| x.as_str()).unwrap_or_default());
+	let preview_type = |host: &str| match host {
+		"preview" => "/preview/pre",
+		"external-preview" => "/preview/external-pre",
+		_ => "/img",
+	};
 
-			let image_url = REDLIB_PREVIEW_LINK_REGEX.find(&formatted_url).map_or("", |m| m.as_str());
-			let mut image_caption = REDLIB_PREVIEW_TEXT_REGEX.find(&formatted_url).map_or("", |m| m.as_str());
-
-			/* As long as image_caption isn't empty remove first and last four characters of image_text to leave us with just the text in the caption without any HTML.
-			This makes it possible to enclose it in a <figcaption> later on without having stray HTML breaking it */
-			if !image_caption.is_empty() {
-				image_caption = &image_caption[1..image_caption.len() - 4];
+	// A paragraph that is only a preview link becomes an embedded image, with the link text as caption unless that is a link itself
+	text1 = REDDIT_PREVIEW_PARAGRAPH_REGEX
+		.replace_all(&text1, |caps: &regex::Captures<'_>| {
+			if caps.get(4).is_none() {
+				return caps[0].to_string();
 			}
-
-			// image_url contains > at the end of it, and right above this we remove image_text's front >, leaving us with just a single > between them
-			let image_to_replace = format!("<p><a href=\"{image_url}{image_caption}</a></p>");
-
-			/* We don't want to show a caption that's just the image's link, so we check if we find a Reddit preview link within the image's caption.
-			If we don't find one we must have actual text, so we include a <figcaption> block that contains it.
-			Otherwise we don't include the <figcaption> block as we don't need it. */
-			let _image_replacement = if REDDIT_PREVIEW_REGEX.find(image_caption).is_none() {
+			let image_url = format!("{}{}", preview_type(&caps[1]), &caps[2]);
+			let image_caption = &caps[3];
+			if REDDIT_PREVIEW_REGEX.find(image_caption).is_none() {
 				// Without this " would show as \" instead. "\&quot;" is how the quotes are formatted within image_text beforehand
 				format!(
 					"<figure><a href=\"{image_url}<img loading=\"lazy\" src=\"{image_url}</a><figcaption>{}</figcaption></figure>",
@@ -1452,23 +1530,13 @@ pub fn rewrite_urls(input_text: &str) -> String {
 				)
 			} else {
 				format!("<figure><a href=\"{image_url}<img loading=\"lazy\" src=\"{image_url}</a></figure>")
-			};
+			}
+		})
+		.to_string();
 
-			/* In order to know if we're dealing with a normal or external preview we need to take a look at the first capture group of REDDIT_PREVIEW_REGEX
-			if it's preview we're dealing with something that needs /preview/pre, external-preview is /preview/external-pre, and i is /img */
-			let reddit_preview_regex_capture = REDDIT_PREVIEW_REGEX.captures(&text1).unwrap().get(1).map_or("", |m| m.as_str());
-
-			let _preview_type = match reddit_preview_regex_capture {
-				"preview" => "/preview/pre",
-				"external-preview" => "/preview/external-pre",
-				_ => "/img",
-			};
-
-			text1 = REDDIT_PREVIEW_REGEX
-				.replace(&text1, format!("{_preview_type}$2"))
-				.replace(&image_to_replace, &_image_replacement)
-		}
-	}
+	REDDIT_PREVIEW_REGEX
+		.replace_all(&text1, |caps: &regex::Captures<'_>| format!("{}{}", preview_type(&caps[1]), &caps[2]))
+		.to_string()
 }
 
 // Match Giphy URLs in comment anchor tags, capturing the GIF ID
@@ -1536,7 +1604,9 @@ pub fn rewrite_emotes(media_metadata: &Value, comment: String) -> String {
 		index -= 1;
 
 		// Convert our current index in id_vec into a string so we can search through it with regex
-		let current_id = id_vec[index].to_string();
+		let Some(current_id) = id_vec.get(index).map(ToString::to_string) else {
+			continue;
+		};
 
 		/* The ID number can be multiple lengths, so we capture it with regex.
 		We also want to only attempt anything when we get matches to avoid panicking */
@@ -1544,19 +1614,21 @@ pub fn rewrite_emotes(media_metadata: &Value, comment: String) -> String {
 			// Format the ID to include the colons it has in the comment text
 			let id = format!(":{}:", &id_capture[1]);
 
-			// Convert current link to string to search through it with the regex
-			let link = link_vec[index].to_string();
+			// The link as text to search through it with the regex
+			let link = link_vec[index].as_str().unwrap_or_default();
 
 			// Make sure we only do operations when we get matches, otherwise we panic when trying to access the first match
-			if let Some(link_capture) = REDDIT_EMOTE_LINK_REGEX.captures(&link) {
+			if let Some(link_capture) = REDDIT_EMOTE_LINK_REGEX.captures(link) {
 				/* Reddit sends a size for the image based on whether it's alone or accompanied by text.
 				It's a good idea and makes everything look nicer, so we'll do the same. */
-				let size = media_metadata.json_path(&size_path).first().unwrap().to_string();
+				let Some(size) = media_metadata.json_path(&size_path).first().and_then(Value::as_u64) else {
+					continue;
+				};
 
 				// Replace the ID we found earlier in the comment with the respective image and it's link from the regex capture
 				let to_replace_with = format!(
-					"<img loading=\"lazy\" src=\"/emote/{} width=\"{size}\" height=\"{size}\" style=\"vertical-align:text-bottom\">",
-					&link_capture[1]
+					"<img loading=\"lazy\" src=\"/emote/{}\" width=\"{size}\" height=\"{size}\" style=\"vertical-align:text-bottom\">",
+					htmlescape::encode_minimal(&link_capture[1])
 				);
 
 				// Inside the comment replace the ID we found with the string that will embed the image
@@ -1653,12 +1725,22 @@ pub fn template(t: &impl Template) -> Response<Body> {
 		.unwrap_or_default()
 }
 
+/// Whether `path` stays on this instance. Browsers read `//host` and `/\host`
+/// as another site, and drop tabs and line breaks before they look.
+fn is_local_path(path: &str) -> bool {
+	let mut chars = path.chars();
+	chars.next() == Some('/') && !matches!(chars.next(), Some('/' | '\\')) && !path.contains(char::is_control)
+}
+
+/// Redirects to `path` on this instance, or to `/` when it leads elsewhere:
+/// part of it often comes from the request or from Reddit.
 pub fn redirect(path: &str) -> Response<Body> {
+	let path = if is_local_path(path) { path } else { "/" };
 	Response::builder()
 		.status(302)
 		.header("content-type", "text/html")
 		.header("Location", path)
-		.body(format!("Redirecting to <a href=\"{path}\">{path}</a>...").into())
+		.body(format!("Redirecting to <a href=\"{0}\">{0}</a>...", htmlescape::encode_minimal(path)).into())
 		.unwrap_or_default()
 }
 
@@ -1777,11 +1859,6 @@ pub fn scrape_comment_prefetch() -> usize {
 	get_setting("REDLIB_SCRAPE_COMMENT_PREFETCH").and_then(|val| val.parse().ok()).unwrap_or(0)
 }
 
-/// Feed requests the gql backend makes to fill one r/all page, at least 1.
-pub fn gql_feed_requests() -> usize {
-	get_setting("REDLIB_GQL_FEED_REQUESTS").and_then(|val| val.parse().ok()).filter(|&n| n > 0).unwrap_or(2)
-}
-
 /// Returns true if the config/env variable `REDLIB_ROBOTS_DISABLE_INDEXING` carries the
 /// value `on`.
 ///
@@ -1833,6 +1910,24 @@ pub fn theme_label(theme: &str) -> &str {
 pub fn short_git_hash() -> &'static str {
 	let hash = env!("GIT_HASH").trim();
 	hash.get(..7).unwrap_or(hash)
+}
+
+/// The release version, or `dev-<short hash>` for builds between releases.
+pub fn version() -> &'static str {
+	env!("REDLIB_VERSION")
+}
+
+/// The GitHub release of this build, or its commit for builds between releases.
+pub fn version_url() -> String {
+	version_url_for(&get_source_url(), version(), env!("GIT_HASH"))
+}
+
+fn version_url_for(source: &str, version: &str, commit: &str) -> String {
+	if version.starts_with("dev-") {
+		format!("{source}/commit/{commit}")
+	} else {
+		format!("{source}/releases/tag/{version}")
+	}
 }
 
 /// Determines if a request should redirect to a NSFW landing gate.
@@ -2166,6 +2261,34 @@ fn get_mime_type(url: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
 	#[test]
+	fn test_redirect_stays_on_this_instance() {
+		let location = |path: &str| super::redirect(path).headers()["Location"].to_str().unwrap().to_string();
+		for local in ["/", "/settings", "/r/rust/new?after=t3_x&t=day#top", "/search?q=https://example.org//x"] {
+			assert_eq!(location(local), local);
+		}
+		for elsewhere in [
+			"//example.org",
+			"/\\example.org",
+			"/\t/example.org",
+			"https://example.org/",
+			"javascript:alert(1)",
+			"example.org",
+			"",
+		] {
+			assert_eq!(location(elsewhere), "/", "{elsewhere:?}");
+		}
+	}
+
+	#[tokio::test]
+	async fn test_redirect_body_escapes_the_path() {
+		let body = super::redirect("/search?q=\"><img src=x>&t=all").into_body().collect_bytes().await.unwrap();
+		assert_eq!(
+			String::from_utf8_lossy(&body),
+			r#"Redirecting to <a href="/search?q=&quot;&gt;&lt;img src=x&gt;&amp;t=all">/search?q=&quot;&gt;&lt;img src=x&gt;&amp;t=all</a>..."#
+		);
+	}
+
+	#[test]
 	fn test_time_unknown_is_empty() {
 		// A missing timestamp parses as 0; show nothing instead of Jan 01 1970
 		assert_eq!(super::time(0.0), (String::new(), String::new()));
@@ -2183,7 +2306,10 @@ mod tests {
 		assert!(super::combined_feed_subreddits("/comments/abc.json").is_empty());
 	}
 
-	use super::{deflate_compress, deflate_decompress, format_num, format_url, render_bullet_lists, rewrite_emotes, rewrite_urls, url_path_basename, Post, Preferences};
+	use super::{
+		deflate_compress, deflate_decompress, format_num, format_url, normalize_share_base, render_bullet_lists, rewrite_emotes, rewrite_urls, share_base, url_path_basename,
+		Post, Preferences,
+	};
 	use super::{page_feed_url, prefix_relative_urls, Media};
 	use serde_json::{json, Value};
 
@@ -2200,6 +2326,50 @@ mod tests {
 	fn test_markdown_shows_html_as_text() {
 		let html = crate::utils::markdown_html("<script>alert(1)</script>\n\n```\nx\n```\n\nhi <img src=x onerror=alert(1)>");
 		assert!(!html.contains("<script") && !html.contains("<img"), "{html}");
+	}
+
+	#[test]
+	fn test_is_safe_link() {
+		for safe in [
+			"https://example.org/a?b=c:d#e",
+			"HTTP://example.org",
+			" https://example.org ",
+			"mailto:a@example.org",
+			"steam://run/440",
+			"/r/rust",
+			"//example.org/a",
+			"#wiki_rules",
+			"wiki/index",
+			"?sort=new&t=1:2",
+			"",
+		] {
+			assert!(super::is_safe_link(safe), "{safe:?}");
+		}
+		for unsafe_link in [
+			"javascript:alert(1)",
+			"JavaScript:alert(1)",
+			" javascript:alert(1)",
+			"java\tscript:alert(1)",
+			"java\nscript:alert(1)",
+			"\u{1}javascript:alert(1)",
+			"data:text/html,<script>alert(1)</script>",
+			"vbscript:x",
+			"blob:https://example.org/x",
+			"https\t://example.org",
+		] {
+			assert!(!super::is_safe_link(unsafe_link), "{unsafe_link:?}");
+		}
+	}
+
+	#[test]
+	fn test_markdown_links_only_safe_schemes() {
+		let html = crate::utils::markdown_html(
+			"```\nx\n```\n\n[a](javascript:alert(1)) [b](https://example.org/b) [c](/r/rust) ![d](data:image/svg+xml,x) ![e](https://i.redd.it/e.png) <javascript:alert(2)>",
+		);
+		assert!(!html.contains("href=\"javascript") && !html.contains("src=\"data"), "{html}");
+		assert!(html.contains(r#"<a href="">a</a>"#), "{html}");
+		assert!(html.contains(r#"<a href="https://example.org/b">b</a> <a href="/r/rust">c</a>"#), "{html}");
+		assert!(html.contains(r#"<img src="" alt="d" /> <img src="https://i.redd.it/e.png" alt="e" />"#), "{html}");
 	}
 
 	#[test]
@@ -2268,10 +2438,11 @@ mod tests {
 			format_url("https://external-packaged-media.redd.it/t3_x/3p/streamable/y/video.mp4?v=1"),
 			"/packaged-external/t3_x/3p/streamable/y/video.mp4?v=1"
 		);
-		assert_eq!(
-			format_url("https://v.redd.it/foo/HLSPlaylist.m3u8?a=bar&v=1&f=sd"),
-			"/hls/foo/HLSPlaylist.m3u8?a=bar&v=1&f=sd"
-		);
+		assert_eq!(format_url("https://v.redd.it/foo/HLSPlaylist.m3u8?a=bar&v=1&f=sd"), "/hls/foo/HLSPlaylist.m3u8");
+		assert_eq!(format_url("https://v.redd.it/foo/HLSPlaylist.m3u8"), "/hls/foo/HLSPlaylist.m3u8");
+		// cookied backend hands out cf.v.redd.it URLs; they must rewrite to the same /hls/ and /vid/ routes
+		assert_eq!(format_url("https://cf.v.redd.it/foo/HLSPlaylist.m3u8?f=hd&v=1&a=bar"), "/hls/foo/HLSPlaylist.m3u8");
+		assert_eq!(format_url("https://cf.v.redd.it/foo/DASH_360.mp4?source=fallback"), "/vid/foo/DASH/360.mp4");
 		assert_eq!(
 			format_url("https://www.redditstatic.com/gold/awards/icon/icon.png"),
 			"/static/gold/awards/icon/icon.png"
@@ -2319,10 +2490,11 @@ mod tests {
 			more_replies_new_page: "on".to_owned(),
 			light_theme: String::new(),
 			dark_theme: String::new(),
+			share_link: String::new(),
 		};
 		let urlencoded = serde_urlencoded::to_string(prefs).expect("Failed to serialize Prefs");
 
-		assert_eq!(urlencoded, "theme=laserwave&front_page=default&layout=compact&wide=on&blur_spoiler=on&show_nsfw=off&blur_nsfw=on&hide_hls_notification=off&video_quality=best&hide_sidebar_and_summary=off&use_hls=on&autoplay_videos=on&fixed_navbar=on&disable_visit_reddit_confirmation=on&comment_sort=confidence&post_sort=top&subscriptions=memes%2Bmildlyinteresting&filters=&hide_awards=off&hide_score=off&remove_default_feeds=off&geo_filter=GLOBAL&clean_urls=off&posts_per_page=25&max_comment_thread_depth=-1&more_replies_new_page=on&light_theme=&dark_theme=");
+		assert_eq!(urlencoded, "theme=laserwave&front_page=default&layout=compact&wide=on&blur_spoiler=on&show_nsfw=off&blur_nsfw=on&hide_hls_notification=off&video_quality=best&hide_sidebar_and_summary=off&use_hls=on&autoplay_videos=on&fixed_navbar=on&disable_visit_reddit_confirmation=on&comment_sort=confidence&post_sort=top&subscriptions=memes%2Bmildlyinteresting&filters=&hide_awards=off&hide_score=off&remove_default_feeds=off&geo_filter=GLOBAL&clean_urls=off&posts_per_page=25&max_comment_thread_depth=-1&more_replies_new_page=on&light_theme=&dark_theme=&share_link=");
 	}
 
 	#[test]
@@ -2373,10 +2545,31 @@ mod tests {
 	}
 
 	#[test]
+	fn rewrite_urls_many_preview_links_on_one_line() {
+		let link = r#"<a href="https://i.redd.it/a.jpg">https://i.redd.it/a.jpg</a>"#;
+		let input = format!("<div class=\"md\"><p>{}</p>\n</div>", vec![link; 400].join(" "));
+		let output = format!("<div class=\"md\"><p>{}</p>\n</div>", vec![r#"<a href="/img/a.jpg">/img/a.jpg</a>"#; 400].join(" "));
+		let (tx, rx) = std::sync::mpsc::channel();
+		std::thread::spawn(move || tx.send(rewrite_urls(&input)));
+		assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)).expect("rewrite_urls took over 5s"), output);
+	}
+
+	#[test]
 	fn test_rewriting_image_links() {
 		let input = r#"<p><a href="https://preview.redd.it/6awags382xo31.png?width=2560&amp;format=png&amp;auto=webp&amp;s=9c563aed4f07a91bdd249b5a3cea43a79710dcfc">caption 1</a></p>"#;
 		let output = r#"<figure><a href="/preview/pre/6awags382xo31.png?width=2560&amp;format=png&amp;auto=webp&amp;s=9c563aed4f07a91bdd249b5a3cea43a79710dcfc"><img loading="lazy" src="/preview/pre/6awags382xo31.png?width=2560&amp;format=png&amp;auto=webp&amp;s=9c563aed4f07a91bdd249b5a3cea43a79710dcfc"></a><figcaption>caption 1</figcaption></figure>"#;
 		assert_eq!(rewrite_urls(input), output);
+
+		let lookalike = r#"<a href="https://i.redd.it.example.org/a.jpg">https://preview.redd.it-example.org/a.jpg</a>"#;
+		assert_eq!(rewrite_urls(lookalike), lookalike);
+		let userinfo = r#"<a href="https://i.redd.it@example.org/a.jpg">https://preview.redd.it:x@example.org/a.jpg</a>"#;
+		assert_eq!(rewrite_urls(userinfo), userinfo);
+		let encoded = r#"<a href="https://i.redd.it%40x@example.org/a.jpg">https://i.redd.it&amp;x@example.org/a.jpg</a>"#;
+		assert_eq!(rewrite_urls(encoded), encoded);
+		// URL parsers drop tabs and line breaks and keep spaces, `<` and `>` in userinfo, so none of them end the host.
+		let unusual = "<a href=\"https://i.redd.it\t@example.org/a.jpg\">https://i.redd.it\n@example.org/a.jpg</a><a href=\"https://i.redd.it <>@example.org/a.jpg\">x</a>";
+		assert_eq!(rewrite_urls(unusual), unusual);
+		assert_eq!(rewrite_urls("see https://i.redd.it"), "see /img");
 	}
 
 	#[tokio::test]
@@ -2387,7 +2580,7 @@ mod tests {
 		}});
 		let body = super::parse_post(&post).await.body;
 		assert!(
-			body.contains("[deleted] — <a href=\"https://undelete.pullpush.io/r/rust/comments/abc/t/\">view deleted post</a>"),
+			body.contains("[deleted] — <a href=\"https://ihsoyct.github.io/r/rust/comments/abc/t/\">view deleted post</a>"),
 			"{body}"
 		);
 	}
@@ -2431,6 +2624,21 @@ mod tests {
 		let comment_input = r#"<div class="comment_body "><div class="md"><p>:2028:</p></div></div>"#;
 		let output = r#"<div class="comment_body "><div class="md"><p><img loading="lazy" src="/emote/t5_31hpy/PW6WsOaLcd.png" width="60" height="60" style="vertical-align:text-bottom"></p></div></div>"#;
 		assert_eq!(rewrite_emotes(&json_input, comment_input.to_string()), output);
+	}
+
+	#[test]
+	fn test_emote_metadata_cannot_add_markup_or_panic() {
+		let comment = "<p>:1:</p>";
+		let emote = |link: &str, size: Value| json!({ "emote|t5_x|1": { "id": "emote|t5_x|1", "s": { "u": link, "y": size } } });
+		let link = "https://reddit-econ-prod-assets-permanent.s3.amazonaws.com/asset-manager/t5_x/a.png";
+		assert_eq!(
+			rewrite_emotes(&emote(&format!("{link}\" onerror=\"alert(1)"), json!(20)), comment.to_string()),
+			r#"<p><img loading="lazy" src="/emote/t5_x/a.png&quot; onerror=&quot;alert(1)" width="20" height="20" style="vertical-align:text-bottom"></p>"#
+		);
+		// A size that isn't a number, no size, and a link without an id
+		assert_eq!(rewrite_emotes(&emote(link, json!("20\" onload=\"x")), comment.to_string()), comment);
+		assert_eq!(rewrite_emotes(&json!({ "a": { "id": "emote|t5_x|1", "s": { "u": link } } }), comment.to_string()), comment);
+		assert_eq!(rewrite_emotes(&json!({ "a": { "s": { "u": link, "y": 20 } } }), comment.to_string()), comment);
 	}
 
 	#[test]
@@ -2525,6 +2733,7 @@ How`s your monitor by the way? Any IPS bleed whatsoever? I either got lucky or t
 			&prefs.more_replies_new_page,
 			&prefs.light_theme,
 			&prefs.dark_theme,
+			&prefs.share_link,
 		);
 		let mut cut = bincode::serialized_size(&newer).unwrap() as usize;
 		if !with_geo {
@@ -2547,6 +2756,7 @@ How`s your monitor by the way? Any IPS bleed whatsoever? I either got lucky or t
 			more_replies_new_page: "on".to_owned(),
 			light_theme: "gruvboxlight".to_owned(),
 			dark_theme: "nord".to_owned(),
+			share_link: "r.naa.gg".to_owned(),
 			..Preferences::default()
 		}
 	}
@@ -2563,6 +2773,7 @@ How`s your monitor by the way? Any IPS bleed whatsoever? I either got lucky or t
 		assert_eq!(decoded.posts_per_page, "");
 		assert_eq!(decoded.max_comment_thread_depth, "");
 		assert_eq!(decoded.more_replies_new_page, "off");
+		assert_eq!(decoded.share_link, "");
 	}
 
 	#[test]
@@ -2584,6 +2795,7 @@ How`s your monitor by the way? Any IPS bleed whatsoever? I either got lucky or t
 				more_replies_new_page: "off".to_owned(),
 				light_theme: String::new(),
 				dark_theme: String::new(),
+				share_link: String::new(),
 				..sample_prefs()
 			}
 		);
@@ -2600,9 +2812,57 @@ How`s your monitor by the way? Any IPS bleed whatsoever? I either got lucky or t
 			Preferences {
 				light_theme: String::new(),
 				dark_theme: String::new(),
+				share_link: String::new(),
 				..sample_prefs()
 			}
 		);
+	}
+
+	#[test]
+	fn test_revision_4_code_gets_default_share_link() {
+		// sample_prefs() as exported before revision 5
+		let code = "ϽΟΥºÅµгະයƠಓĕໝΨହŰಆ੧৷۱გખѴʦÆઐʬदōफո۸ཏìΣ୯ൻĴஹɖҏწຽৠѧ๙Ցиഥශѹശဂ૫ऽറ";
+		let bytes = deflate_decompress(base2048::decode(code).unwrap()).unwrap();
+		let decoded = Preferences::from_bincode(&bytes).unwrap();
+		assert_eq!(
+			decoded,
+			Preferences {
+				share_link: String::new(),
+				..sample_prefs()
+			}
+		);
+	}
+
+	#[test]
+	fn share_base_normalizes_the_address() {
+		let norm = normalize_share_base;
+		assert_eq!(norm("r.naa.gg"), Some("https://r.naa.gg".to_owned()));
+		assert_eq!(norm(" r.naa.gg/ "), Some("https://r.naa.gg".to_owned()));
+		assert_eq!(norm("https://r.naa.gg/"), Some("https://r.naa.gg".to_owned()));
+		assert_eq!(norm("http://10.0.2.8:18080"), Some("http://10.0.2.8:18080".to_owned()));
+		assert_eq!(norm("https://example.org/redlib/"), Some("https://example.org/redlib".to_owned()));
+		assert_eq!(norm("HTTPS://R.Naa.GG?x=1#y"), Some("https://r.naa.gg".to_owned()));
+		assert_eq!(norm(""), None);
+		assert_eq!(norm("   "), None);
+		assert_eq!(norm("javascript:alert(1)"), None);
+		assert_eq!(norm("javascript://%0Aalert(1)"), None);
+		assert_eq!(norm("data:text/html,x"), None);
+		assert_eq!(norm("ftp://r.naa.gg"), None);
+		assert_eq!(norm("https://"), None);
+		assert_eq!(norm("not a host"), None);
+	}
+
+	#[test]
+	fn share_base_default_precedence() {
+		let reddit = "https://www.reddit.com";
+		assert_eq!(share_base("", None, None), reddit);
+		assert_eq!(share_base("", None, Some("https://example.org/")), "https://example.org");
+		assert_eq!(share_base("", Some("r.naa.gg"), Some("https://example.org")), "https://r.naa.gg");
+		assert_eq!(share_base("my.host", Some("r.naa.gg"), Some("https://example.org")), "https://my.host");
+		// Invalid values fall through to the next one.
+		assert_eq!(share_base("javascript:alert(1)", Some("r.naa.gg"), None), "https://r.naa.gg");
+		assert_eq!(share_base("javascript:alert(1)", Some("ftp://x"), Some("https://example.org")), "https://example.org");
+		assert_eq!(share_base("javascript:alert(1)", Some(""), Some("")), reddit);
 	}
 
 	#[test]
@@ -2611,6 +2871,14 @@ How`s your monitor by the way? Any IPS bleed whatsoever? I either got lucky or t
 		let bytes = prefs.to_bincode().unwrap();
 		assert_eq!(bytes[0], super::REVISIONED_PREFS_MARKER);
 		assert_eq!(Preferences::from_bincode(&bytes).unwrap(), prefs);
+	}
+
+	#[test]
+	fn test_inflating_stops_at_the_limit() {
+		assert_eq!(deflate_decompress(deflate_compress(vec![0; 4096]).unwrap()).unwrap().len(), 4096);
+		// a few kilobytes that would inflate to 8 MB
+		let bomb = deflate_compress(vec![0; 8 * 1024 * 1024]).unwrap();
+		assert!(deflate_decompress(bomb).is_err());
 	}
 
 	#[test]
@@ -2672,5 +2940,12 @@ How`s your monitor by the way? Any IPS bleed whatsoever? I either got lucky or t
 			r#"<a href="https://redlib.example/r/rust">r/rust</a><img src="https://redlib.example/preview/pre/x.png"><a href="//example.com">x</a><a href="https://a.b/c">y</a>"#
 		);
 		assert_eq!(prefix_relative_urls(html, ""), html);
+	}
+
+	#[test]
+	fn version_url_links_the_release_or_the_commit() {
+		let source = "https://github.com/redlib-org/redlib";
+		assert_eq!(super::version_url_for(source, "2026.1102.1", "abc"), format!("{source}/releases/tag/2026.1102.1"));
+		assert_eq!(super::version_url_for(source, "dev-0123456", "0123456789"), format!("{source}/commit/0123456789"));
 	}
 }

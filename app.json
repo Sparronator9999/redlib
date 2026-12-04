@@ -89,9 +89,6 @@
     "REDLIB_SCRAPE_COMMENT_PREFETCH": {
       "required": false
     },
-    "REDLIB_GQL_FEED_REQUESTS": {
-      "required": false
-    },
     "REDLIB_FULL_URL": {
       "required": false
     },
@@ -117,6 +114,9 @@
         "required": false
     },
     "REDLIB_DEFAULT_DARK_THEME": {
+        "required": false
+    },
+    "REDLIB_DEFAULT_SHARE_LINK": {
         "required": false
     }
   }

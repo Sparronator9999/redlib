@@ -4,7 +4,8 @@ use std::collections::HashMap;
 
 // CRATES
 use crate::body::Body;
-use crate::server::ResponseExt;
+use crate::instance_info::MessageTemplate;
+use crate::server::{is_cross_site, ResponseExt};
 use crate::subreddit::join_until_size_limit;
 use crate::utils::{deflate_decompress, redirect, template, Preferences};
 use askama::Template;
@@ -25,7 +26,10 @@ struct SettingsTemplate {
 
 // CONSTANTS
 
-const PREFS: [&str; 26] = [
+/// The largest form a client may post, read into memory as a whole.
+const MAX_FORM_BYTES: usize = 1024 * 1024;
+
+const PREFS: [&str; 27] = [
 	"theme",
 	"front_page",
 	"layout",
@@ -52,6 +56,7 @@ const PREFS: [&str; 26] = [
 	"more_replies_new_page",
 	"light_theme",
 	"dark_theme",
+	"share_link",
 ];
 
 pub static GEO_FILTERS: [(&str, &str); 250] = [
@@ -337,7 +342,7 @@ pub async fn set(req: Request<Body>) -> Result<Response<Body>, String> {
 		.collect();
 
 	// Aggregate the body...
-	let body_bytes = body.collect_bytes().await.map_err(|e| e.to_string())?;
+	let body_bytes = body.collect_bytes_up_to(MAX_FORM_BYTES).await.map_err(|e| e.to_string())?;
 
 	let form = url::form_urlencoded::parse(&body_bytes).collect::<HashMap<_, _>>();
 
@@ -533,19 +538,35 @@ fn set_cookies_method(req: Request<Body>, remove_cookies: bool) -> Response<Body
 
 /// Set cookies using response "Set-Cookie" header
 pub async fn restore(req: Request<Body>) -> Result<Response<Body>, String> {
-	Ok(set_cookies_method(req, true))
+	Ok(confirm_from_another_site(&req).unwrap_or_else(|| set_cookies_method(req, true)))
 }
 
 pub async fn update(req: Request<Body>) -> Result<Response<Body>, String> {
-	Ok(set_cookies_method(req, false))
+	Ok(confirm_from_another_site(&req).unwrap_or_else(|| set_cookies_method(req, false)))
+}
+
+/// These links change settings on a GET, so any site could change a visitor's
+/// by linking to one. Coming from another site, the link is shown to click
+/// again instead of applied.
+fn confirm_from_another_site(req: &Request<Body>) -> Option<Response<Body>> {
+	if !is_cross_site(req.headers()) {
+		return None;
+	}
+	let link = htmlescape::encode_minimal(req.uri().path_and_query().map_or("/settings", |link| link.as_str()));
+	Some(template(&MessageTemplate {
+		title: "Change your settings?".to_string(),
+		body: format!("<p>The link you followed changes your settings on this instance.</p><br><p><a href=\"{link}\">Change my settings</a></p>"),
+		prefs: Preferences::new(req),
+		url: req.uri().to_string(),
+	}))
 }
 
 pub async fn encoded_restore(req: Request<Body>) -> Result<Response<Body>, String> {
-	let body = req.into_body().collect_bytes().await.map_err(|e| format!("Failed to get bytes from request body: {e}"))?;
-
-	if body.len() > 1024 * 1024 {
-		return Err("Request body too large".to_string());
-	}
+	let body = req
+		.into_body()
+		.collect_bytes_up_to(MAX_FORM_BYTES)
+		.await
+		.map_err(|e| format!("Failed to get bytes from request body: {e}"))?;
 
 	let encoded_prefs = form_urlencoded::parse(&body)
 		.find(|(key, _)| key == "encoded_prefs")
@@ -573,6 +594,32 @@ pub async fn encoded_restore(req: Request<Body>) -> Result<Response<Body>, Strin
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use sealed_test::prelude::*;
+
+	#[tokio::test]
+	async fn test_settings_link_from_another_site_asks_first() {
+		let request = |site: Option<&str>| {
+			let request = Request::builder().uri("/settings/restore/?theme=dark&redirect=settings");
+			site
+				.into_iter()
+				.fold(request, |request, site| request.header("Sec-Fetch-Site", site))
+				.body(Body::empty())
+				.unwrap()
+		};
+		// typed, bookmarked or opened from another program, and from this instance's own pages
+		for site in [None, Some("none"), Some("same-origin"), Some("same-site")] {
+			let response = restore(request(site)).await.unwrap();
+			assert_eq!(response.status(), 302, "{site:?}");
+			assert!(response.headers().contains_key("Set-Cookie"), "{site:?}");
+		}
+		for handler in [restore(request(Some("cross-site"))).await, update(request(Some("cross-site"))).await] {
+			let response = handler.unwrap();
+			assert_eq!(response.status(), 200);
+			assert!(!response.headers().contains_key("Set-Cookie"));
+			let body = response.into_body().collect_bytes().await.unwrap();
+			assert!(String::from_utf8_lossy(&body).contains(r#"<a href="/settings/restore/?theme=dark&amp;redirect=settings">"#));
+		}
+	}
 
 	/// A raw `+` in the link would come back as a space, a raw `&` would end the address.
 	#[test]
@@ -585,5 +632,17 @@ mod tests {
 		.render()
 		.unwrap();
 		assert!(html.contains(r#"href="/settings?return_to=/r/a%2Bb/new%3Fafter%3Dx%26t%3Dday""#));
+	}
+
+	#[sealed_test(env = [("REDLIB_DEFAULT_SHARE_LINK", "https://r.example.org")])]
+	fn test_share_link_field_leaves_out_the_instance_default() {
+		let html = SettingsTemplate {
+			prefs: Preferences::new(&Request::new(Body::from(""))),
+			url: String::new(),
+			return_url: String::new(),
+		}
+		.render()
+		.unwrap();
+		assert!(html.contains(r#"id="share_link" value="" placeholder="https://r.example.org""#));
 	}
 }
